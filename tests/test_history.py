@@ -298,6 +298,24 @@ def test_rules_crud():
     assert store.list_rules() == [c, a2]
     assert store.delete_rule(a["id"]) is True and store.delete_rule(a["id"]) is False
     assert store.list_rules() == [c]
+    store.list_rules().clear()                                # callers get copies, cache can't be corrupted
+    store.list_rules()[0]["project"] = "junk"
+    assert store.list_rules() == [c]
+    try:
+        store.add_rule("bogus", "a", "x")
+        assert False
+    except sqlite3.IntegrityError:
+        pass
+
+
+def test_group_rule_single_hop():
+    # a -> b and b -> c: a's rows show as b (not c), b's own rows as c
+    reset()
+    store.write_minute(BASE, minute(cpu=40, projects={"a": 10, "b": 20}))
+    store.add_rule("group", "a", "b")
+    store.add_rule("group", "b", "c")
+    out = store.query_history("24h", now=BASE + 60, cpu_count=4, gpu_count=1)
+    assert {p["project"]: p["cpu_avg"] for p in out["projects"]} == {"b": 10, "c": 20}
 
 
 def test_group_rule_relabels_history():
@@ -327,7 +345,7 @@ def test_group_rule_merges_projects():
     reset()
     for i in range(60):
         store.write_minute(BASE + i * 60, minute(cpu=40, projects={"a": 25, "b": 12.5},
-                                                 procs={"a": {"p": 25}, "b": {"q": 12.5}}))
+                                                 procs={"a": {"p": 25}, "b": {"p": 7.5, "q": 5}}))
     store.add_rule("group", "a", "x")
     store.add_rule("group", "b", "x")
     out = store.query_history("24h", now=BASE + 3600, cpu_count=4, gpu_count=1)
@@ -340,7 +358,9 @@ def test_group_rule_merges_projects():
     assert abs(x["active_hours"] - 1.0) < 1e-9 and x["last_active"] == BASE + 59 * 60   # wall time, not 2.0
     procs = store.query_processes("24h", "x", now=BASE + 3600, cpu_count=4)
     assert [p["name"] for p in procs] == ["p", "q"]
-    assert abs(procs[0]["cpu_core_hours"] - 1.0) < 1e-9 and abs(procs[1]["cpu_core_hours"] - 0.5) < 1e-9
+    # "p" runs in both members: one row, summed (25 + 7.5 % of 4 cores for 1 h)
+    assert abs(procs[0]["cpu_core_hours"] - 1.3) < 1e-9 and abs(procs[1]["cpu_core_hours"] - 0.2) < 1e-9
+    assert procs[0]["ram_avg_mb"] == 20
 
 
 def S(cpu, projects):  # projects: {name: (cpu, ram_mb, gpu_util, gpu_mem_mb, {proc: cpu})}

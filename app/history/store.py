@@ -12,6 +12,7 @@ host was actually measured, so sampler downtime is a gap, not idle time.
 """
 import math
 import sqlite3
+import threading
 from typing import TypedDict
 
 from app.core import config
@@ -85,34 +86,40 @@ def init_history() -> None:
         c.executescript(SCHEMA)
 
 
-_rules: list[dict] | None = None   # list_rules() cache, shared: callers must not mutate; add/delete drop it
+# list_rules() cache. The lock spans SELECT+assign and commit+invalidate, so a reader
+# can never store a list that predates a write that already dropped the cache.
+_rules: list[dict] | None = None
+_rules_lock = threading.Lock()
 
 
 def list_rules() -> list[dict]:
     global _rules
-    if _rules is None:
-        with connect() as c:
-            _rules = _all(c, "SELECT id, kind, match, project FROM hist_rules ORDER BY kind, match", {})
-    return _rules
+    with _rules_lock:
+        if _rules is None:
+            with connect() as c:
+                _rules = _all(c, "SELECT id, kind, match, project FROM hist_rules ORDER BY kind, match", {})
+        return [dict(r) for r in _rules]   # copies: callers can't corrupt the cache
 
 
 def add_rule(kind: str, match: str, project: str) -> dict:
     """Insert, or update the project of the existing (kind, match) rule."""
     global _rules
-    with connect() as c:
-        c.execute("INSERT INTO hist_rules (kind, match, project) VALUES (?, ?, ?) "
-                  "ON CONFLICT (kind, match) DO UPDATE SET project = excluded.project", (kind, match, project))
-        row = _all(c, "SELECT id, kind, match, project FROM hist_rules WHERE kind = :k AND match = :m",
-                   {"k": kind, "m": match})[0]
-    _rules = None
+    with _rules_lock:
+        with connect() as c:
+            c.execute("INSERT INTO hist_rules (kind, match, project) VALUES (?, ?, ?) "
+                      "ON CONFLICT (kind, match) DO UPDATE SET project = excluded.project", (kind, match, project))
+            row = _all(c, "SELECT id, kind, match, project FROM hist_rules WHERE kind = :k AND match = :m",
+                       {"k": kind, "m": match})[0]
+        _rules = None
     return row
 
 
 def delete_rule(rule_id: int) -> bool:
     global _rules
-    with connect() as c:
-        deleted = c.execute("DELETE FROM hist_rules WHERE id = ?", (rule_id,)).rowcount > 0
-    _rules = None
+    with _rules_lock:
+        with connect() as c:
+            deleted = c.execute("DELETE FROM hist_rules WHERE id = ?", (rule_id,)).rowcount > 0
+        _rules = None
     return deleted
 
 

@@ -3,6 +3,8 @@ services:
     build: .
     restart: unless-stopped
     pid: host
+    # So the dashboard's own processes resolve to their compose project instead of "system".
+    cgroup: host
     # Host networking: no Docker bridge/NAT — uvicorn binds the host's PORT directly,
     # like a native service. Fits a host monitor (already pid: host).
     network_mode: host

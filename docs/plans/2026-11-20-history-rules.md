@@ -10,6 +10,10 @@
 
 **Spec:** none by decision (CLAUDE.md); design approved in chat on 2026-11-20 and recorded under Decisions.
 
+## Status (paused 2026-11-20)
+
+Tasks 1–4 done and reviewed (parent `6c17cc5`, `2ebd5b3`, `80d3b55`, `561da62`, `173b2fb`; frontend `f194534`, `ecc8bb7`). **Next:** Task 5, then the final whole-branch review (parent from `61b4b94`, frontend from `2dc4a11`) and one fix wave. The parent's `frontend` submodule pointer is not bumped yet (Task 5 does it).
+
 ## Decisions (approved in chat)
 
 - `HISTORY_RETENTION_DAYS` in `.env` (default `90`), passed through `docker-compose.yml`. The 1-minute window stays 7 days (`FINE_DAYS = min(7, retention)`).

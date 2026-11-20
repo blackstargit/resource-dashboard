@@ -274,6 +274,61 @@ def test_aggregate_top3_processes():
     assert sorted(p["name"] for p in rows["processes"]) == ["p2", "p3", "p4"]
 
 
+def test_aggregate_drops_idle_processes():
+    from app.history.sampler import Sample, aggregate
+    P = lambda cpu, ram, gm: dict(cpu=cpu, ram_mb=ram, gpu_mem_mb=gm)  # noqa: E731
+    prj = lambda procs: dict(cpu=5, ram_mb=230, gpu_util=0, gpu_mem_mb=1, procs=procs)  # noqa: E731
+    s = Sample(ts=0, cpu=5, ram=50, rx=1, tx=2, projects={
+        "a": prj({"idle": P(0, 10, 0), "busy": P(5, 10, 0), "fat": P(0, 200, 0)}),
+        "b": prj({"idle": P(0, 10, 0), "gpu": P(0, 10, 1)})})
+    kept = sorted((p["project"], p["name"]) for p in aggregate([s])["processes"])
+    assert kept == [("a", "busy"), ("a", "fat"), ("b", "gpu")], kept
+
+
+def test_resolve_project_applies_map():
+    from app.core import config
+    from app.history import projects
+    import io
+    saved = config.PROJECT_MAP
+    config.PROJECT_MAP = {"llama-server": "omnibreach"}
+    projects.open = lambda *a, **k: io.StringIO("0::/system.slice/llama-server.service\n")  # shadows builtin
+    try:
+        assert resolve_project(1) == "omnibreach"
+    finally:
+        del projects.open
+        config.PROJECT_MAP = saved
+
+
+def test_sampler_tick_survives_exception():
+    import time
+    from app.history import sampler
+    calls, written = [], []
+
+    class Flaky:
+        def collect(self):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            return sampler.Sample(ts=60.0 * len(calls), cpu=1, ram=1, rx=0, tx=0)
+
+    saved = sampler._Collector, sampler.SAMPLE_SECONDS, sampler.write_minute, sampler.rollup
+    sampler._Collector, sampler.SAMPLE_SECONDS = Flaky, 0.01
+    sampler.write_minute = lambda ts, rows: written.append(ts)
+    sampler.rollup = lambda now: None
+    stop = threading.Event()
+    t = threading.Thread(target=sampler._run, args=(stop,), daemon=True)
+    try:
+        t.start()
+        deadline = time.time() + 5
+        while not written and time.time() < deadline:
+            time.sleep(0.01)
+        assert t.is_alive() and len(calls) >= 4 and written, (calls, written)
+    finally:
+        stop.set()
+        t.join(5)
+        sampler._Collector, sampler.SAMPLE_SECONDS, sampler.write_minute, sampler.rollup = saved
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

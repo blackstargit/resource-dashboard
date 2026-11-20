@@ -45,6 +45,7 @@ def _avg_max(values: list[float], n: int) -> tuple[float, float]:
 
 
 def _keep(p: dict) -> bool:
+    """Shared keep threshold for project and process rows (drops idle noise)."""
     return p["cpu_avg"] >= 0.1 or p["ram_avg_mb"] >= 50 or p["gpu_mem_avg_mb"] > 0
 
 
@@ -81,6 +82,7 @@ def aggregate(samples: list[Sample]) -> MinuteRows:
                           "cpu_avg": sum(v.get("cpu", 0) for v in vals) / n,
                           "ram_avg_mb": sum(v.get("ram_mb", 0) for v in vals) / n,
                           "gpu_mem_avg_mb": sum(v.get("gpu_mem_mb", 0) for v in vals) / n})
+        procs = [r for r in procs if _keep(r)]
         procs.sort(key=lambda r: r["cpu_avg"], reverse=True)
         processes += procs[:TOP_PROCESSES_PER_PROJECT]
 

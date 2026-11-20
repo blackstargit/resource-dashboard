@@ -35,7 +35,7 @@ resource-dashboard/
 │   └── routers/               # auth.py, resources.py, stream.py (SSE)
 ├── tests/test_auth.py         # the only test — plain script, no pytest
 ├── frontend/                  # React/Vite dashboard (submodule, own repo)
-├── docs/                      # overview.md, screenshot.png
+├── docs/                      # overview.md, screenshot.png, plans/ (active plans; delete when done)
 ├── RUN.md                     # how to run: Docker deployment + local dev
 ├── deploy/cloudflared.yml     # reference tunnel ingress (secondary host)
 ├── archive/                   # superseded: resource-dash.service (systemd)

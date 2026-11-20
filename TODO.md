@@ -14,13 +14,12 @@ Pick a specific process and track it from start to end (CPU/RAM/GPU over its
 whole lifetime, exit time/code), not just the live top-N snapshot that
 `app/collectors/processes.py` gives today.
 
-### Metrics history database `[decision]`
+### Metrics history (90 days, per project) `[next]`
 
-Persist metrics over time instead of only streaming live values. The idea was a
-Postgres-compatible time-series database you can query with `psql` — most likely
-**TimescaleDB** (a Postgres extension). Open questions: retention period, sample
-rate, and whether it runs as a second compose service. Note `data/dashboard.db`
-(SQLite) already exists, but only for the user and sessions.
+Plan: [docs/plans/2026-11-20-metrics-history.md](docs/plans/2026-11-20-metrics-history.md)
+(decisions recorded there: SQLite, 1-min/7d then 15-min/90d, cgroup-based
+project attribution, host-total network only). Later: per-user sessions
+reported by the projects themselves, lined up against this history.
 
 ---
 

@@ -9,6 +9,7 @@ os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
 # Keep the self-check fast; production uses the config default.
 os.environ["PBKDF2_ITERATIONS"] = "1000"
 
+import sqlite3  # noqa: E402
 import threading  # noqa: E402
 from app.core.db import connect  # noqa: E402  (must follow the env setup above)
 
@@ -57,6 +58,177 @@ def test_parse_project_map():
 
 def test_resolve_missing_pid():
     assert resolve_project(2**22 + 12345) == "other"
+
+
+
+from app.history import store  # noqa: E402
+
+DAY = 86400
+BASE = 1_700_000_100 - (1_700_000_100 % 900)   # 900-aligned (not 1800-aligned)
+TABLES = ("hist_host", "hist_gpu", "hist_project", "hist_process", "hist_names")
+
+
+def reset():
+    store.init_history()
+    with connect() as c:
+        for t in TABLES:
+            c.execute(f"DELETE FROM {t}")
+
+
+def minute(cpu, projects=None, procs=None):
+    """projects: {name: cpu}; procs: {project: {process: cpu}}."""
+    return {
+        "host": dict(cpu_avg=cpu, cpu_max=cpu, ram_avg=50, ram_max=50,
+                     rx_avg=1000, rx_max=1000, tx_avg=500, tx_max=500),
+        "gpus": [dict(gpu=0, util_avg=cpu, util_max=cpu, mem_avg_mb=1000, mem_max_mb=1000, temp_max=60)],
+        "projects": [dict(project=p, cpu_avg=v, cpu_max=v, ram_avg_mb=100, ram_max_mb=100,
+                          gpu_util_avg=0, gpu_util_max=0, gpu_mem_avg_mb=0, gpu_mem_max_mb=0)
+                     for p, v in (projects or {}).items()],
+        "processes": [dict(project=p, name=n, cpu_avg=v, ram_avg_mb=10, gpu_mem_avg_mb=0)
+                      for p, ps in (procs or {}).items() for n, v in ps.items()],
+    }
+
+
+def rows(table):
+    with connect() as c:
+        c.row_factory = sqlite3.Row
+        return sorted((dict(r) for r in c.execute(f"SELECT * FROM {table}")), key=lambda r: tuple(r.values()))
+
+
+def count(table, res=None):
+    q, args = f"SELECT COUNT(*) FROM {table}", ()
+    if res is not None:
+        q, args = q + " WHERE res = ?", (res,)
+    with connect() as c:
+        return c.execute(q, args).fetchone()[0]
+
+
+def test_write_minute_idempotent():
+    reset()
+    store.write_minute(BASE, minute(cpu=10, projects={"a": 20}, procs={"a": {"p": 20}}))
+    store.write_minute(BASE, minute(cpu=10, projects={"a": 20}, procs={"a": {"p": 20}}))   # no IntegrityError
+    assert [count(t) for t in TABLES] == [1, 1, 1, 1, 2]
+    assert rows("hist_host")[0]["cpu_avg"] == 10 and rows("hist_project")[0]["cpu_avg"] == 20
+
+
+def test_rollup_avg_peak_and_zero_fill():
+    # 15 minutes: cpu 10 except one minute at 90; project "a" present in 5 of 15 minutes at cpu 30
+    reset()
+    for i in range(15):
+        store.write_minute(BASE + i * 60, minute(cpu=90 if i == 7 else 10, projects={"a": 30} if i < 5 else {}))
+    store.rollup(now=BASE + 8 * DAY)
+    host = rows("hist_host")
+    assert [(r["res"], r["ts"]) for r in host] == [(900, BASE)]
+    assert abs(host[0]["cpu_avg"] - (14 * 10 + 90) / 15) < 1e-6 and host[0]["cpu_max"] == 90
+    gpu = rows("hist_gpu")
+    assert [(r["res"], r["ts"], r["gpu"]) for r in gpu] == [(900, BASE, 0)]
+    assert abs(gpu[0]["util_avg"] - (14 * 10 + 90) / 15) < 1e-6 and gpu[0]["util_max"] == 90
+    proj = rows("hist_project")
+    assert [(r["res"], r["ts"]) for r in proj] == [(900, BASE)]
+    assert abs(proj[0]["cpu_avg"] - 30 * 5 / 15) < 1e-6 and proj[0]["cpu_max"] == 30
+    assert abs(proj[0]["ram_avg_mb"] - 100 * 5 / 15) < 1e-6
+    assert [count(t, res=60) for t in TABLES[:4]] == [0, 0, 0, 0]
+
+
+def test_rollup_twice_is_stable():
+    reset()
+    for i in range(15):
+        store.write_minute(BASE + i * 60, minute(cpu=10 + i, projects={"a": i}, procs={"a": {"p": i}}))
+    store.rollup(now=BASE + 8 * DAY)
+    before = [rows(t) for t in TABLES]
+    assert [len(r) for r in before] == [1, 1, 1, 1, 2]
+    store.rollup(now=BASE + 8 * DAY)
+    assert [rows(t) for t in TABLES] == before
+
+
+def test_rollup_keeps_top3_processes():
+    # 5 processes in one project -> 3 remain, highest cpu
+    reset()
+    for i in range(15):
+        store.write_minute(BASE + i * 60, minute(cpu=10, projects={"a": 15},
+                                                 procs={"a": {f"p{k}": k + 1 for k in range(5)}}))
+    store.rollup(now=BASE + 8 * DAY)
+    with connect() as c:
+        got = dict(c.execute("SELECT n.name, p.cpu_avg FROM hist_process p JOIN hist_names n ON n.id = p.name"
+                             " WHERE p.res = 900").fetchall())
+    assert got == {"p2": 3.0, "p3": 4.0, "p4": 5.0}, got
+    assert count("hist_process") == 3
+
+
+def test_retention():
+    reset()
+    store.write_minute(BASE, minute(cpu=10, projects={"a": 5}, procs={"a": {"p": 5}}))
+    store.write_minute(BASE + 89 * DAY, minute(cpu=10, projects={"a": 5}, procs={"a": {"p": 5}}))
+    store.rollup(now=BASE + 91 * DAY)
+    assert [count(t) for t in TABLES[:4]] == [1, 1, 1, 1]
+    assert rows("hist_host")[0]["ts"] == BASE + 89 * DAY
+
+
+def test_query_mixed_resolution():
+    # one 900-s row at cpu 20 + fifteen 60-s rows at cpu 40, same 1800-s bucket -> 30
+    reset()
+    with connect() as c:
+        c.execute("INSERT INTO hist_host VALUES (900, ?, 20, 20, 50, 50, 1000, 1000, 500, 500)", (BASE + 900,))
+    for i in range(15):
+        store.write_minute(BASE + 1800 + i * 60, minute(cpu=40))
+    out = store.query_history("7d", now=BASE + DAY, cpu_count=4, gpu_count=1)
+    assert out["bucket"] == 1800 and [h["t"] for h in out["host"]] == [BASE + 900]
+    assert abs(out["host"][0]["cpu_avg"] - 30) < 1e-6 and out["host"][0]["cpu_max"] == 40
+
+
+def test_query_gap_not_idle():
+    # project at cpu 50 for 5 measured minutes, sampler down the other 10 minutes of a 15-min bucket
+    # project "b" at cpu 50 in only 1 of those 5 measured minutes -> 10 (absent measured minutes = 0)
+    reset()
+    for i in range(5):
+        store.write_minute(BASE + i * 60, minute(cpu=60, projects={"a": 50, "b": 50} if i == 0 else {"a": 50}))
+    out = store.query_history("7d", now=BASE + DAY, cpu_count=4, gpu_count=1)
+    series = {p["project"]: p for p in out["projects"]}
+    assert [p["t"] for p in out["projects"]] == [BASE - 900] * 2   # BASE is in the 2nd half of an 1800-s bucket
+    assert abs(series["a"]["cpu_avg"] - 50) < 1e-6 and series["a"]["cpu_max"] == 50
+    assert abs(series["b"]["cpu_avg"] - 10) < 1e-6 and series["b"]["cpu_max"] == 50
+
+
+def test_totals():
+    # project at cpu 25 % of a 4-core host for 60 minutes -> 1.0 core-hour; active_hours 1.0
+    # project "b" at cpu 0.5 % -> never active
+    reset()
+    for i in range(60):
+        store.write_minute(BASE + i * 60, minute(cpu=30, projects={"a": 25, "b": 0.5}))
+    out = store.query_history("24h", now=BASE + 3600, cpu_count=4, gpu_count=1)
+    assert out["range"] == "24h" and out["bucket"] == 300 and len(out["host"]) == 12
+    a, b = out["totals"]
+    assert a["project"] == "a" and b["project"] == "b"
+    assert abs(a["cpu_core_hours"] - 1.0) < 1e-9 and abs(a["active_hours"] - 1.0) < 1e-9
+    assert a["gpu_hours"] == 0 and a["ram_avg_mb"] == 100 and a["gpu_mem_peak_mb"] == 0
+    assert a["last_active"] == BASE + 59 * 60
+    assert abs(b["cpu_core_hours"] - 0.02) < 1e-9 and b["active_hours"] == 0 and b["last_active"] is None
+
+
+def test_query_processes():
+    # process "p" at cpu 25 % of a 4-core host for 60 minutes -> 1.0 core-hour; "q" half that
+    reset()
+    for i in range(60):
+        store.write_minute(BASE + i * 60, minute(cpu=30, projects={"a": 37.5},
+                                                 procs={"a": {"p": 25, "q": 12.5}, "b": {"z": 99}}))
+    out = store.query_processes("24h", "a", now=BASE + 3600, cpu_count=4)
+    assert [p["name"] for p in out] == ["p", "q"]
+    assert abs(out[0]["cpu_core_hours"] - 1.0) < 1e-9 and abs(out[1]["cpu_core_hours"] - 0.5) < 1e-9
+    assert out[0]["ram_avg_mb"] == 10 and out[0]["gpu_mem_peak_mb"] == 0
+
+
+def test_unknown_range():
+    reset()
+    try:
+        store.query_history("2y", 0, 1, 1)
+        assert False
+    except ValueError:
+        pass
+    try:
+        store.query_processes("2y", "a", 0, 1)
+        assert False
+    except ValueError:
+        pass
 
 
 if __name__ == "__main__":

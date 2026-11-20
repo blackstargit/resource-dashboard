@@ -26,10 +26,12 @@ try:
         nvmlDeviceGetFanSpeed,
         nvmlDeviceGetComputeRunningProcesses,
         nvmlDeviceGetGraphicsRunningProcesses,
+        nvmlDeviceGetProcessUtilization,
         NVML_TEMPERATURE_GPU,
         NVML_CLOCK_SM,
         NVML_CLOCK_MEM,
         NVMLError,
+        NVMLError_NotFound,
     )
     NVML_AVAILABLE = True
     try:
@@ -173,5 +175,35 @@ def get_gpu_process_info() -> dict:
                 continue
     except Exception as exc:
         logger.error("Error getting GPU process info: %s", exc)
+
+    return result
+
+
+def get_gpu_process_util(since_us: int) -> dict:
+    """
+    Return {pid: smUtil %} summed over GPUs (max per pid per GPU) for samples
+    newer than since_us. Stateless. A GPU with no samples, or any other error,
+    contributes nothing; {} if NVML is unavailable.
+    """
+    if not NVML_AVAILABLE:
+        return {}
+
+    result: dict = {}
+    try:
+        for i in range(nvmlDeviceGetCount()):
+            try:
+                samples = nvmlDeviceGetProcessUtilization(nvmlDeviceGetHandleByIndex(i), since_us)
+            except NVMLError_NotFound:
+                continue  # no samples in the window
+            except NVMLError as exc:
+                logger.debug("Process utilisation unavailable on GPU %d: %s", i, exc)
+                continue
+            per_gpu: dict = {}
+            for s in samples:
+                per_gpu[s.pid] = max(per_gpu.get(s.pid, 0), s.smUtil)
+            for pid, util in per_gpu.items():
+                result[pid] = result.get(pid, 0) + util
+    except Exception as exc:
+        logger.error("Error getting GPU process utilisation: %s", exc)
 
     return result

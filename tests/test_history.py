@@ -245,6 +245,35 @@ def test_unknown_range():
         pass
 
 
+def S(cpu, projects):  # projects: {name: (cpu, ram_mb, gpu_util, gpu_mem_mb, {proc: cpu})}
+    from app.history.sampler import Sample
+    return Sample(ts=0, cpu=cpu, ram=50, rx=1, tx=2, gpus=[],
+                  projects={n: dict(cpu=c, ram_mb=r, gpu_util=gu, gpu_mem_mb=gm,
+                                    procs={k: dict(cpu=v, ram_mb=1, gpu_mem_mb=0) for k, v in pr.items()})
+                            for n, (c, r, gu, gm, pr) in projects.items()})
+
+
+def test_aggregate_avg_and_peak():
+    from app.history.sampler import aggregate
+    rows = aggregate([S(10, {"a": (40, 100, 0, 0, {"p": 40})}), S(30, {})])
+    assert rows["host"]["cpu_avg"] == 20 and rows["host"]["cpu_max"] == 30
+    a = next(p for p in rows["projects"] if p["project"] == "a")
+    assert a["cpu_avg"] == 20 and a["cpu_max"] == 40          # absent sample counts as 0
+
+
+def test_aggregate_drops_idle_projects():
+    from app.history.sampler import aggregate
+    rows = aggregate([S(5, {"idle": (0.0, 10, 0, 0, {}), "busy": (1, 10, 0, 0, {})})])
+    assert [p["project"] for p in rows["projects"]] == ["busy"]
+
+
+def test_aggregate_top3_processes():
+    from app.history.sampler import aggregate
+    procs = {f"p{i}": i for i in range(5)}
+    rows = aggregate([S(5, {"a": (10, 100, 0, 0, procs)})])
+    assert sorted(p["name"] for p in rows["processes"]) == ["p2", "p3", "p4"]
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

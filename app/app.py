@@ -7,6 +7,8 @@ Call create_app() to get a fully wired application instance.
 This keeps application setup out of main.py so it is easy to
 import in tests or other entry points without running the server.
 """
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -14,6 +16,8 @@ from fastapi.staticfiles import StaticFiles
 from app.core import auth
 from app.core.config import API_V1_PREFIX, FRONTEND_DIST
 from app.core.logging import get_logger, setup_logging
+from app.history.sampler import start_sampler
+from app.history.store import init_history
 from app.routers import auth as auth_router
 from app.routers import resources, stream
 
@@ -24,6 +28,14 @@ PUBLIC_PATHS = {
     f"{API_V1_PREFIX}/auth/challenge",
     f"{API_V1_PREFIX}/auth/login",
 }
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_history()
+    stop = start_sampler()
+    yield
+    stop()
 
 
 def create_app() -> FastAPI:
@@ -37,6 +49,7 @@ def create_app() -> FastAPI:
             "Streams real-time CPU, RAM, Disk, and GPU statistics."
         ),
         version="1.1.0",
+        lifespan=lifespan,
     )
 
     logger.info("Auth: %s", auth.seed_admin())

@@ -111,6 +111,20 @@ def test_write_minute_idempotent():
     assert rows("hist_host")[0]["cpu_avg"] == 10 and rows("hist_project")[0]["cpu_avg"] == 20
 
 
+def test_write_minute_rewrite_drops_stale_rows():
+    # same ts written with projects {"a", "b"}, then rewritten with only {"a"} -> only "a", second write's values
+    reset()
+    store.write_minute(BASE, minute(cpu=10, projects={"a": 20, "b": 30}, procs={"a": {"p": 20}, "b": {"q": 30}}))
+    store.write_minute(BASE, minute(cpu=15, projects={"a": 25}, procs={"a": {"p": 25}}))
+    with connect() as c:
+        proj = c.execute("SELECT n.name, p.cpu_avg FROM hist_project p JOIN hist_names n ON n.id = p.project"
+                         " WHERE p.res = 60 AND p.ts = ?", (BASE,)).fetchall()
+        procs = c.execute("SELECT n.name, p.cpu_avg FROM hist_process p JOIN hist_names n ON n.id = p.name"
+                          " WHERE p.res = 60 AND p.ts = ?", (BASE,)).fetchall()
+    assert proj == [("a", 25.0)], proj
+    assert procs == [("p", 25.0)], procs
+    assert [count(t) for t in TABLES[:4]] == [1, 1, 1, 1] and rows("hist_host")[0]["cpu_avg"] == 15
+
 def test_rollup_avg_peak_and_zero_fill():
     # 15 minutes: cpu 10 except one minute at 90; project "a" present in 5 of 15 minutes at cpu 30
     reset()

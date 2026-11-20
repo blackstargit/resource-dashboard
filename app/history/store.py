@@ -87,9 +87,11 @@ def _insert(c: sqlite3.Connection, table: str, cols: tuple[str, ...], ts: int, i
 
 
 def write_minute(ts: int, rows: MinuteRows) -> None:
-    """Store one minute. Writing the same ts again replaces, never double counts."""
+    """Store one minute. Writing the same ts again replaces the whole minute, never double counts."""
     ts = int(ts)
     with connect() as c:
+        for table in ("hist_host", "hist_gpu", "hist_project", "hist_process"):
+            c.execute(f"DELETE FROM {table} WHERE res = {FINE_RES} AND ts = ?", (ts,))
         _insert(c, "hist_host", HOST_COLS, ts, [rows["host"]])
         _insert(c, "hist_gpu", GPU_COLS, ts, rows["gpus"])
         _insert(c, "hist_project", PROJECT_COLS, ts,

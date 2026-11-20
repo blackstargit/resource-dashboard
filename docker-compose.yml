@@ -29,7 +29,7 @@ services:
       LOGIN_WINDOW_SECONDS: ${LOGIN_WINDOW_SECONDS:-300}
     volumes:
       - /:/host:ro
-      # Persists the user and active sessions across restarts.
+      # Persists the user, active sessions and the 90-day metrics history across restarts.
       - dashboard-data:/data
 
 volumes:

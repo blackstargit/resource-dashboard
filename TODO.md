@@ -14,13 +14,6 @@ Pick a specific process and track it from start to end (CPU/RAM/GPU over its
 whole lifetime, exit time/code), not just the live top-N snapshot that
 `app/collectors/processes.py` gives today.
 
-### Metrics history (90 days, per project) `[next]`
-
-Plan: [docs/plans/2026-11-20-metrics-history.md](docs/plans/2026-11-20-metrics-history.md)
-(decisions recorded there: SQLite, 1-min/7d then 15-min/90d, cgroup-based
-project attribution, host-total network only). Later: per-user sessions
-reported by the projects themselves, lined up against this history.
-
 ---
 
 ## Cleanup

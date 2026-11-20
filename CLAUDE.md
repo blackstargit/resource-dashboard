@@ -31,16 +31,17 @@ resource-dashboard/
 ├── app/
 │   ├── app.py                 # create_app(): auth middleware, routers, SPA mount
 │   ├── collectors/            # cpu, ram, disk, gpu, network, processes, system
-│   ├── core/                  # config.py (env), auth.py (signing scheme), logging.py
-│   └── routers/               # auth.py, resources.py, stream.py (SSE)
-├── tests/test_auth.py         # the only test — plain script, no pytest
+│   ├── core/                  # config.py (env), auth.py (signing scheme), db.py (SQLite connect), logging.py
+│   ├── history/               # projects.py (pid → project), store.py (hist_* tables), sampler.py (thread)
+│   └── routers/               # auth.py, resources.py, stream.py (SSE), history.py
+├── tests/                     # test_auth.py, test_history.py — plain scripts, no pytest
 ├── frontend/                  # React/Vite dashboard (submodule, own repo)
-├── docs/                      # overview.md, screenshot.png, plans/ (active plans; delete when done)
+├── docs/                      # overview.md, screenshot.png
 ├── RUN.md                     # how to run: Docker deployment + local dev
 ├── deploy/cloudflared.yml     # reference tunnel ingress (secondary host)
 ├── archive/                   # superseded: resource-dash.service (systemd)
 ├── Dockerfile                 # 2 stages: pnpm build → python:3.12-slim + uv
-├── docker-compose.yml         # pid: host, network_mode: host, / → /host:ro
+├── docker-compose.yml         # pid/cgroup: host, network_mode: host, / → /host:ro
 ├── docker-compose.gpu.yml     # NVIDIA overlay
 ├── main.py / seed.py          # entry point / reseed admin from .env
 ├── CLAUDE.md                  # this file: project rules, architecture, deployment, index
@@ -62,7 +63,8 @@ uv sync                          # install deps into .venv
 cp .env.example .env             # then set ADMIN_USERNAME / ADMIN_PASSWORD (min 12 chars) — server exits without them
 uv run python main.py            # serves API + built frontend on one port
 uv run python seed.py            # (re)seed the single admin user; rotating the password revokes all sessions
-uv run python -m tests.test_auth # the only test: login/replay/retargeting/revocation (must be -m, run from repo root)
+uv run python -m tests.test_auth    # login/replay/retargeting/revocation (plain scripts: must be -m, run from repo root)
+uv run python -m tests.test_history # DB helper, project attribution, store rollup/queries, sampler
 ```
 
 Frontend (`frontend/`):
@@ -102,9 +104,9 @@ Full guide: [RUN.md](RUN.md). Deployment is Docker only; running natively is for
 
 **Collectors** (`app/collectors/`) are each capability-checked independently. `GET /api/v1/resources/health` reports which work on the host and the frontend degrades panels rather than erroring (e.g. no NVIDIA GPU). GPU uses `pynvml`; Windows also lists non-NVIDIA GPUs via WMI (name/VRAM only). Network reports raw bytes/sec RX/TX.
 
-**History.** A sampler thread (`app/history/sampler.py`) takes a sample every 10 s and writes 1-min rows into the existing SQLite `DB_PATH` (tables `hist_*`); hourly, rows older than 7 d roll up to 15-min, and everything is dropped after 90 d. Processes are attributed to projects via their cgroups; `PROJECT_MAP` maps names and `DOCKER_CONTAINERS_DIR` locates container metadata (both passed through `docker-compose.yml`). Served by `GET /api/v1/history` and `/history/processes`.
+**History.** A sampler thread (`app/history/sampler.py`) takes a sample every 10 s and writes 1-min rows, each metric as avg + peak, into the existing SQLite `DB_PATH` (tables `hist_*`, via `app/core/db.py`); hourly, rows older than 7 d roll up to 15-min, and everything is dropped after 90 d. Sampler downtime shows as a gap, not zeros. Network is host totals only (per-process needs eBPF — out of scope). Each process is attributed to a project via `/proc/<pid>/cgroup` (`app/history/projects.py`): Docker → compose project label (else container name); systemd service → unit name without `.service`; user sessions → `user-<uid>`; anything else → `system`; unreadable → `other`. `PROJECT_MAP` merges names (e.g. `llama-server=omnibreach,server=omnibreach`) and `DOCKER_CONTAINERS_DIR` locates container metadata (both passed through `docker-compose.yml`). A project or process row is stored only if CPU avg ≥ 0.1 %, RAM avg ≥ 50 MB or GPU memory > 0, with at most 3 processes per project ranked by CPU (fixed constants, not config). The sampler keeps its own psutil baselines and never calls the collectors that hold the live stream's delta state (`get_cpu_stats`, `get_network_stats`, `get_top_processes`). Per-project GPU util comes from `nvmlDeviceGetProcessUtilization` with a wall-clock `since_us`, unverified under real GPU load: if it reads 0 while GPUs are busy, suspect that (GPU memory attribution is separate and unaffected). Served by `GET /api/v1/history` and `/history/processes`.
 
-**The container monitors the host, not itself.** `docker-compose.yml` runs `pid: host` and `network_mode: host`, and bind-mounts host `/` read-only at `/host` (`DISK_PATH=/host`). That's why `ALLOW_PROCESS_KILL` (the one destructive endpoint, `DELETE /api/v1/resources/processes/{pid}`) defaults to `false` — enabling it lets the browser SIGTERM real host processes.
+**The container monitors the host, not itself.** `docker-compose.yml` runs `pid: host`, `cgroup: host` (so the dashboard's own processes resolve to their compose project, not `system`) and `network_mode: host`, and bind-mounts host `/` read-only at `/host` (`DISK_PATH=/host`). That's why `ALLOW_PROCESS_KILL` (the one destructive endpoint, `DELETE /api/v1/resources/processes/{pid}`) defaults to `false` — enabling it lets the browser SIGTERM real host processes.
 
 **Config** is centralized in `app/core/config.py`, read from `.env` via `python-dotenv`, defaults matching `.env.example`. No per-environment settings; Docker overrides via `docker-compose.yml`'s `environment:` block. A new env var is only tunable in Docker if it's also passed through there.
 

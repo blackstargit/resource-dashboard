@@ -64,9 +64,10 @@ The container monitors the **host** machine, not itself: it shares the host's PI
 ├── app/
 │   ├── app.py              # FastAPI factory: auth middleware, routers, SPA mount
 │   ├── collectors/         # cpu, ram, disk, gpu, network, processes, system
-│   ├── core/               # config (env), auth (HMAC signing scheme), logging
-│   └── routers/            # auth, resources, stream (SSE)
-├── tests/test_auth.py      # auth self-check (plain script)
+│   ├── core/               # config (env), auth (HMAC signing scheme), db (SQLite connect), logging
+│   ├── history/            # projects (pid → project), store (90-day tables), sampler (thread)
+│   └── routers/            # auth, resources, stream (SSE), history
+├── tests/                  # test_auth, test_history self-checks (plain scripts)
 ├── frontend/               # React dashboard (git submodule)
 ├── docs/                   # overview, screenshot
 ├── RUN.md                  # deployment (Docker) + local development
@@ -88,12 +89,14 @@ Available environment variables (see `.env.example`):
 - `HOST`: Server host (default: 127.0.0.1)
 - `DISK_PATH`: Filesystem path to report disk usage for (default: `/`). In Docker this points at the bind-mounted host root (`/host`).
 - `ADMIN_USERNAME` / `ADMIN_PASSWORD`: The one dashboard user. Required (min 12 characters). Seeded into SQLite on startup.
-- `DB_PATH`: SQLite file holding the user and active sessions (default: `data/dashboard.db`; `/data/dashboard.db` on the `dashboard-data` volume in Docker).
+- `DB_PATH`: SQLite file holding the user, active sessions and the 90-day metrics history (default: `data/dashboard.db`; `/data/dashboard.db` on the `dashboard-data` volume in Docker).
 - `SESSION_TTL_SECONDS`: Session lifetime (default: 604800 — 7 days).
 - `PBKDF2_ITERATIONS`: Password-derivation cost (default: 300000). Also the cost an eavesdropper pays per password guess, so higher is safer — but the browser computes it too, so it is a UX trade (~1s on a laptop). Changing it requires re-seeding.
 - `SIGNATURE_WINDOW_SECONDS`: How far a client clock may drift from the server before requests are refused (default: 120).
 - `LOGIN_MAX_FAILURES` / `LOGIN_WINDOW_SECONDS`: Failed logins per IP before a lockout (default: 5 per 300s).
 - `ALLOW_PROCESS_KILL`: Allow terminating host processes from the browser (default: `false`).
+- `PROJECT_MAP`: Merge process groups into named projects for the history, as `name=project` pairs (default: empty), e.g. `llama-server=omnibreach,server=omnibreach`.
+- `DOCKER_CONTAINERS_DIR`: Where Docker container metadata is read to name containers by compose project (default: `/var/lib/docker/containers`; `/host/var/lib/docker/containers` in Docker).
 
 ## Authentication
 
@@ -123,7 +126,8 @@ query parameters (`s`, `t`, `n`, `g`) instead. They are signatures, not bearer t
 appearing in a URL costs nothing.
 
 Run `uv run python -m tests.test_auth` to exercise the whole scheme, including replay,
-retargeting, and revocation.
+retargeting, and revocation; `uv run python -m tests.test_history` covers the metrics
+history. Both are plain scripts, run with `-m` from the repo root.
 
 ## Serving over plain HTTP
 

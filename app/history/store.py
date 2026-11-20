@@ -67,12 +67,53 @@ CREATE TABLE IF NOT EXISTS hist_process (
     res INTEGER NOT NULL, ts INTEGER NOT NULL, project INTEGER NOT NULL, name INTEGER NOT NULL,
     cpu_avg REAL, ram_avg_mb REAL, gpu_mem_avg_mb REAL,
     PRIMARY KEY (res, ts, project, name)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS hist_rules (
+    id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('group','command')),
+    match TEXT NOT NULL, project TEXT NOT NULL, UNIQUE (kind, match));
 """
+
+
+def _display(names: str) -> tuple[str, str]:
+    """(join, expr) for the display project of `hist_names` alias `names`: its group rule's project,
+    else the stored group name. Single hop, applied at query time; stored rows are never rewritten."""
+    return (f"LEFT JOIN hist_rules r ON r.kind = 'group' AND r.match = {names}.name",
+            f"COALESCE(r.project, {names}.name)")
 
 
 def init_history() -> None:
     with connect() as c:
         c.executescript(SCHEMA)
+
+
+_rules: list[dict] | None = None   # list_rules() cache, shared: callers must not mutate; add/delete drop it
+
+
+def list_rules() -> list[dict]:
+    global _rules
+    if _rules is None:
+        with connect() as c:
+            _rules = _all(c, "SELECT id, kind, match, project FROM hist_rules ORDER BY kind, match", {})
+    return _rules
+
+
+def add_rule(kind: str, match: str, project: str) -> dict:
+    """Insert, or update the project of the existing (kind, match) rule."""
+    global _rules
+    with connect() as c:
+        c.execute("INSERT INTO hist_rules (kind, match, project) VALUES (?, ?, ?) "
+                  "ON CONFLICT (kind, match) DO UPDATE SET project = excluded.project", (kind, match, project))
+        row = _all(c, "SELECT id, kind, match, project FROM hist_rules WHERE kind = :k AND match = :m",
+                   {"k": kind, "m": match})[0]
+    _rules = None
+    return row
+
+
+def delete_rule(rule_id: int) -> bool:
+    global _rules
+    with connect() as c:
+        deleted = c.execute("DELETE FROM hist_rules WHERE id = ?", (rule_id,)).rowcount > 0
+    _rules = None
+    return deleted
 
 
 # ponytail: hist_names is never pruned, fine for a few hundred project/process names
@@ -107,7 +148,7 @@ def retention_days() -> int:
 
 
 def rollup(now: float) -> None:
-    """Fold complete 15-min buckets older than FINE_DAYS into 900-s rows, then apply retention.
+    """Fold complete 15-min buckets older than min(FINE_MAX_DAYS, retention) days into 900-s rows, then apply retention.
 
     Project/process averages divide by n = minutes the host was measured in that
     bucket, so a minute where a project has no row counts as zero use.
@@ -176,6 +217,15 @@ def query_history(range_key: str, now: float, cpu_count: int, gpu_count: int) ->
     covered = f"cov AS (SELECT {t} AS t, SUM(res) AS s FROM hist_host WHERE ts >= :since GROUP BY t)"
     covered_total = "(SELECT SUM(res) FROM hist_host WHERE ts >= :since)"
     active = "(cpu_avg >= 1 OR gpu_util_avg >= 1)"
+    join_rule, display = _display("n")
+    # project rows merged per (res, ts, display project): averages add, peaks take the max
+    merged = f"""prj AS (
+        SELECT p.res, p.ts, {display} AS project,
+               SUM(cpu_avg) AS cpu_avg, MAX(cpu_max) AS cpu_max, SUM(ram_avg_mb) AS ram_avg_mb,
+               MAX(ram_max_mb) AS ram_max_mb, SUM(gpu_util_avg) AS gpu_util_avg, MAX(gpu_util_max) AS gpu_util_max,
+               SUM(gpu_mem_avg_mb) AS gpu_mem_avg_mb, MAX(gpu_mem_max_mb) AS gpu_mem_max_mb
+        FROM hist_project p JOIN hist_names n ON n.id = p.project {join_rule}
+        WHERE p.ts >= :since GROUP BY p.res, p.ts, {display})"""
     with connect() as c:
         host = _all(c, f"""
             SELECT {t} AS t,
@@ -191,24 +241,24 @@ def query_history(range_key: str, now: float, cpu_count: int, gpu_count: int) ->
                    MAX(temp_max) AS temp_max
             FROM hist_gpu WHERE ts >= :since GROUP BY t, gpu ORDER BY t, gpu""", p)
         projects = _all(c, f"""
-            WITH {covered}
-            SELECT cov.t AS t, n.name AS project,
+            WITH {covered}, {merged}
+            SELECT cov.t AS t, prj.project AS project,
                    SUM(cpu_avg * res) / cov.s AS cpu_avg, MAX(cpu_max) AS cpu_max,
                    SUM(ram_avg_mb * res) / cov.s AS ram_avg_mb, MAX(ram_max_mb) AS ram_max_mb,
                    SUM(gpu_util_avg * res) / cov.s AS gpu_util_avg, MAX(gpu_util_max) AS gpu_util_max,
                    SUM(gpu_mem_avg_mb * res) / cov.s AS gpu_mem_avg_mb, MAX(gpu_mem_max_mb) AS gpu_mem_max_mb
-            FROM hist_project p JOIN cov ON cov.t = {t} JOIN hist_names n ON n.id = p.project
-            WHERE ts >= :since GROUP BY cov.t, p.project ORDER BY cov.t, n.name""", p)
+            FROM prj JOIN cov ON cov.t = {t}
+            GROUP BY cov.t, prj.project ORDER BY cov.t, prj.project""", p)
         totals = _all(c, f"""
-            SELECT n.name AS project,
+            WITH {merged}
+            SELECT project,
                    SUM(cpu_avg / 100.0 * :cpus * res) / 3600.0 AS cpu_core_hours,
                    SUM(gpu_util_avg / 100.0 * :gpus * res) / 3600.0 AS gpu_hours,
                    SUM(ram_avg_mb * res) / {covered_total} AS ram_avg_mb,
                    MAX(gpu_mem_max_mb) AS gpu_mem_peak_mb,
                    SUM(CASE WHEN {active} THEN res ELSE 0 END) / 3600.0 AS active_hours,
                    MAX(CASE WHEN {active} THEN ts END) AS last_active
-            FROM hist_project p JOIN hist_names n ON n.id = p.project
-            WHERE ts >= :since GROUP BY p.project
+            FROM prj GROUP BY project
             ORDER BY gpu_hours DESC, cpu_core_hours DESC""", p)
     return {"range": range_key, "bucket": bucket, "now": now, "cpu_count": cpu_count, "gpu_count": gpu_count,
             "retention_days": retention_days(),
@@ -216,17 +266,18 @@ def query_history(range_key: str, now: float, cpu_count: int, gpu_count: int) ->
 
 
 def query_processes(range_key: str, project: str, now: float, cpu_count: int) -> list[dict]:
-    """Top 10 process names of one project over the range."""
+    """Top 10 process names of one display project (rules applied) over the range."""
     span, _ = _range(range_key)
     p = {"since": now - span, "project": project, "cpus": cpu_count}
+    join_rule, display = _display("prj")
     with connect() as c:
-        return _all(c, """
+        return _all(c, f"""
             SELECT pn.name AS name,
                    SUM(cpu_avg / 100.0 * :cpus * res) / 3600.0 AS cpu_core_hours,
                    SUM(ram_avg_mb * res) / (SELECT SUM(res) FROM hist_host WHERE ts >= :since) AS ram_avg_mb,
                    MAX(gpu_mem_avg_mb) AS gpu_mem_peak_mb
             FROM hist_process p
             JOIN hist_names prj ON prj.id = p.project
-            JOIN hist_names pn ON pn.id = p.name
-            WHERE prj.name = :project AND ts >= :since
+            JOIN hist_names pn ON pn.id = p.name {join_rule}
+            WHERE {display} = :project AND ts >= :since
             GROUP BY p.name ORDER BY cpu_core_hours DESC LIMIT 10""", p)

@@ -22,8 +22,6 @@ services:
       # Passed through so .env actually controls them; defaults match config.py.
       PBKDF2_ITERATIONS: ${PBKDF2_ITERATIONS:-300000}
       SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-604800}
-      # Merge processes into named projects, e.g. llama-server=omnibreach,server=omnibreach
-      PROJECT_MAP: ${PROJECT_MAP:-}
       DOCKER_CONTAINERS_DIR: /host/var/lib/docker/containers
       SIGNATURE_WINDOW_SECONDS: ${SIGNATURE_WINDOW_SECONDS:-120}
       LOGIN_MAX_FAILURES: ${LOGIN_MAX_FAILURES:-5}

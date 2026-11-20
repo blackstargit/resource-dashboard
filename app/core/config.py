@@ -48,18 +48,9 @@ FRONTEND_DIST: Path = BASE_DIR / "frontend" / "dist"
 # path where the host's root filesystem is bind-mounted (see docker-compose.yml).
 DISK_PATH: str = os.getenv("DISK_PATH", "/")
 
-# ── History: project attribution ──────────────────────────────────────────────
-def parse_project_map(raw: str) -> dict[str, str]:
-    """'a=b, c=d' -> {'a': 'b', 'c': 'd'}; entries without '=' are ignored."""
-    pairs = (item.split("=", 1) for item in raw.split(",") if "=" in item)
-    return {k.strip(): v.strip() for k, v in pairs if k.strip() and v.strip()}
-
-
+# ── History ───────────────────────────────────────────────────────────────────
 # How long metrics history is kept (days, >= 1). The 1-minute window is min(7, this).
 HISTORY_RETENTION_DAYS: int = max(1, int(os.getenv("HISTORY_RETENTION_DAYS", "90")))
-
-# Merge processes into named projects: cgroup name -> project name.
-PROJECT_MAP: dict[str, str] = parse_project_map(os.getenv("PROJECT_MAP", ""))
 
 # Where Docker keeps per-container metadata (in Docker: under the /host mount).
 DOCKER_CONTAINERS_DIR: str = os.getenv("DOCKER_CONTAINERS_DIR", "/var/lib/docker/containers")

@@ -8,7 +8,6 @@ systemd services to the unit name; everything else to user-<uid> / system.
 import json
 import re
 from app.core import config
-from app.core.config import parse_project_map  # noqa: F401  (re-exported)
 
 _DOCKER_SCOPE = re.compile(r"^docker-([0-9a-f]{64})\.scope$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -61,4 +60,4 @@ def resolve_project(pid: int) -> str:
         return "other"
     if kind == "docker":
         name = _docker_name(name)
-    return config.PROJECT_MAP.get(name, name)
+    return name

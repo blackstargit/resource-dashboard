@@ -35,7 +35,7 @@ def test_concurrent_writes():
         assert c.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 400
 
 
-from app.history.projects import parse_cgroup, parse_project_map, resolve_project  # noqa: E402
+from app.history.projects import parse_cgroup, resolve_project  # noqa: E402
 
 ID = "3c7a047fac34286d92ed7b21969ea8e3fb22a55ac7156ae816a1f33f172e33ad"
 
@@ -48,12 +48,6 @@ def test_parse_cgroup():
     assert parse_cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n") == ("user", "user-1000")
     assert parse_cgroup("0::/../../init.scope\n") == ("system", "system")
     assert parse_cgroup("0::/\n") == ("system", "system")
-
-
-def test_parse_project_map():
-    assert parse_project_map("llama-server=omnibreach, server=omnibreach") == {"llama-server": "omnibreach", "server": "omnibreach"}
-    assert parse_project_map("") == {}
-    assert parse_project_map("junk,a=b") == {"a": "b"}
 
 
 def test_resolve_missing_pid():
@@ -71,8 +65,9 @@ TABLES = ("hist_host", "hist_gpu", "hist_project", "hist_process", "hist_names")
 def reset():
     store.init_history()
     with connect() as c:
-        for t in TABLES:
+        for t in TABLES + ("hist_rules",):
             c.execute(f"DELETE FROM {t}")
+    store._rules = None
 
 
 def minute(cpu, projects=None, procs=None):
@@ -204,10 +199,13 @@ def test_all_range():
         span, bucket = store._range("all")
         assert span == 30 * DAY and bucket % 900 == 0 and span / bucket <= 360
     _with_retention(30, run)
-    _with_retention(1, lambda: store._range("all")[1] == 900 or (_ for _ in ()).throw(AssertionError))
+
+    def one_day():
+        assert store._range("all")[1] == 900
+    _with_retention(1, one_day)
 
 
-def test_fine_window_follows_retention():
+def test_short_retention_deletes_old_rows():
     def run():
         reset()
         for t in (BASE, BASE + 2 * DAY):
@@ -289,6 +287,62 @@ def test_unknown_range():
         pass
 
 
+def test_rules_crud():
+    reset()
+    a = store.add_rule("group", "a", "x")
+    c = store.add_rule("command", "python serve.py", "y")
+    assert a == {"id": a["id"], "kind": "group", "match": "a", "project": "x"}
+    assert store.list_rules() == [c, a]                       # ordered by kind, match
+    a2 = store.add_rule("group", "a", "z")                    # same (kind, match) -> update
+    assert a2 == {**a, "project": "z"}
+    assert store.list_rules() == [c, a2]
+    assert store.delete_rule(a["id"]) is True and store.delete_rule(a["id"]) is False
+    assert store.list_rules() == [c]
+
+
+def test_group_rule_relabels_history():
+    # "a" at cpu 25 % of a 4-core host for 60 minutes; rule a -> x relabels series, totals, processes
+    reset()
+    for i in range(60):
+        store.write_minute(BASE + i * 60, minute(cpu=30, projects={"a": 25}, procs={"a": {"p": 25}}))
+    stored = rows("hist_project")
+    q = lambda: store.query_history("24h", now=BASE + 3600, cpu_count=4, gpu_count=1)  # noqa: E731
+    before = q()
+    rule = store.add_rule("group", "a", "x")
+    out = q()
+    assert {p["project"] for p in out["projects"]} == {"x"} and len(out["projects"]) == 12
+    assert [{**p, "project": "a"} for p in out["projects"]] == before["projects"]
+    assert [t["project"] for t in out["totals"]] == ["x"]
+    assert {**out["totals"][0], "project": "a"} == before["totals"][0]
+    assert abs(out["totals"][0]["cpu_core_hours"] - 1.0) < 1e-9
+    assert [p["name"] for p in store.query_processes("24h", "x", now=BASE + 3600, cpu_count=4)] == ["p"]
+    assert store.query_processes("24h", "a", now=BASE + 3600, cpu_count=4) == []
+    assert rows("hist_project") == stored                     # stored rows never rewritten
+    store.delete_rule(rule["id"])
+    assert q() == before
+
+
+def test_group_rule_merges_projects():
+    # a at 25 %, b at 12.5 % of a 4-core host for 60 minutes, both -> x
+    reset()
+    for i in range(60):
+        store.write_minute(BASE + i * 60, minute(cpu=40, projects={"a": 25, "b": 12.5},
+                                                 procs={"a": {"p": 25}, "b": {"q": 12.5}}))
+    store.add_rule("group", "a", "x")
+    store.add_rule("group", "b", "x")
+    out = store.query_history("24h", now=BASE + 3600, cpu_count=4, gpu_count=1)
+    assert len(out["projects"]) == 12 and {p["project"] for p in out["projects"]} == {"x"}   # one row per bucket
+    s = out["projects"][0]
+    assert abs(s["cpu_avg"] - 37.5) < 1e-9 and s["cpu_max"] == 25    # averages add, peak = max of peaks
+    assert abs(s["ram_avg_mb"] - 200) < 1e-9 and s["ram_max_mb"] == 100
+    (x,) = out["totals"]
+    assert x["project"] == "x" and abs(x["cpu_core_hours"] - 1.5) < 1e-9 and abs(x["ram_avg_mb"] - 200) < 1e-9
+    assert abs(x["active_hours"] - 1.0) < 1e-9 and x["last_active"] == BASE + 59 * 60   # wall time, not 2.0
+    procs = store.query_processes("24h", "x", now=BASE + 3600, cpu_count=4)
+    assert [p["name"] for p in procs] == ["p", "q"]
+    assert abs(procs[0]["cpu_core_hours"] - 1.0) < 1e-9 and abs(procs[1]["cpu_core_hours"] - 0.5) < 1e-9
+
+
 def S(cpu, projects):  # projects: {name: (cpu, ram_mb, gpu_util, gpu_mem_mb, {proc: cpu})}
     from app.history.sampler import Sample
     return Sample(ts=0, cpu=cpu, ram=50, rx=1, tx=2, gpus=[],
@@ -329,18 +383,14 @@ def test_aggregate_drops_idle_processes():
     assert kept == [("a", "busy"), ("a", "fat"), ("b", "gpu")], kept
 
 
-def test_resolve_project_applies_map():
-    from app.core import config
+def test_resolve_project_returns_group():
     from app.history import projects
     import io
-    saved = config.PROJECT_MAP
-    config.PROJECT_MAP = {"llama-server": "omnibreach"}
     projects.open = lambda *a, **k: io.StringIO("0::/system.slice/llama-server.service\n")  # shadows builtin
     try:
-        assert resolve_project(1) == "omnibreach"
+        assert resolve_project(1) == "llama-server"
     finally:
         del projects.open
-        config.PROJECT_MAP = saved
 
 
 def test_sampler_tick_survives_exception():

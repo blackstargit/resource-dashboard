@@ -3,33 +3,34 @@ app/history/store.py
 ====================
 Resource history in the app's SQLite file. The sampler writes one 60-s row
 per minute (host, each GPU, each project, top processes per project); an
-hourly rollup folds rows older than FINE_DAYS into 900-s rows and drops
-anything older than RETENTION_DAYS. Every row keeps an average and a peak.
+hourly rollup folds rows older than min(7, retention) days into 900-s rows and drops
+anything older than the retention setting (HISTORY_RETENTION_DAYS). Every row keeps an average and a peak.
 
 Queries weight every row by its duration (`res`), so a range that straddles
 the 60 s / 900 s seam has no step. Project figures divide by the seconds the
 host was actually measured, so sampler downtime is a gap, not idle time.
 """
+import math
 import sqlite3
 from typing import TypedDict
 
+from app.core import config
 from app.core.db import connect
 
-FINE_DAYS = 7
-RETENTION_DAYS = 90
+FINE_MAX_DAYS = 7
 FINE_RES = 60
 COARSE_RES = 900
 TOP_PROCESSES_PER_PROJECT = 3
 
 DAY = 86400
 
+# "all" is computed from retention in _range().
 # range key -> (span seconds, bucket seconds)
 RANGES: dict[str, tuple[int, int]] = {
     "1h": (3600, 60),
     "24h": (86400, 300),
     "7d": (604800, 1800),
     "30d": (2592000, 7200),
-    "90d": (7776000, 21600),
 }
 
 
@@ -101,14 +102,19 @@ def write_minute(ts: int, rows: MinuteRows) -> None:
                  for p in rows["processes"]])
 
 
+def retention_days() -> int:
+    return config.HISTORY_RETENTION_DAYS   # read per call so tests can override
+
+
 def rollup(now: float) -> None:
     """Fold complete 15-min buckets older than FINE_DAYS into 900-s rows, then apply retention.
 
     Project/process averages divide by n = minutes the host was measured in that
     bucket, so a minute where a project has no row counts as zero use.
     """
-    p = {"cutoff": int((now - FINE_DAYS * DAY) // COARSE_RES * COARSE_RES),
-         "old": now - RETENTION_DAYS * DAY, "top": TOP_PROCESSES_PER_PROJECT}
+    retention = retention_days()
+    p = {"cutoff": int((now - min(FINE_MAX_DAYS, retention) * DAY) // COARSE_RES * COARSE_RES),
+         "old": now - retention * DAY, "top": TOP_PROCESSES_PER_PROJECT}
     fine = f"res = {FINE_RES} AND ts < :cutoff"
     bucket = f"ts / {COARSE_RES} * {COARSE_RES}"
     measured = f"n AS (SELECT {bucket} AS b, COUNT(*) AS n FROM hist_host WHERE {fine} GROUP BY b)"
@@ -149,6 +155,9 @@ def rollup(now: float) -> None:
 
 
 def _range(range_key: str) -> tuple[int, int]:
+    if range_key == "all":
+        span = retention_days() * DAY
+        return span, max(COARSE_RES, math.ceil(span / 360 / COARSE_RES) * COARSE_RES)
     if range_key not in RANGES:
         raise ValueError(f"unknown range {range_key!r}")
     return RANGES[range_key]
@@ -202,6 +211,7 @@ def query_history(range_key: str, now: float, cpu_count: int, gpu_count: int) ->
             WHERE ts >= :since GROUP BY p.project
             ORDER BY gpu_hours DESC, cpu_core_hours DESC""", p)
     return {"range": range_key, "bucket": bucket, "now": now, "cpu_count": cpu_count, "gpu_count": gpu_count,
+            "retention_days": retention_days(),
             "host": host, "gpus": gpus, "projects": projects, "totals": totals}
 
 

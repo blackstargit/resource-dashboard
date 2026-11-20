@@ -12,6 +12,7 @@ services:
       HOST: 0.0.0.0
       PORT: ${PORT:-8212}
       DISK_PATH: /host
+      HISTORY_RETENTION_DAYS: ${HISTORY_RETENTION_DAYS:-90}
       DB_PATH: /data/dashboard.db
       # Set these in .env — the user is seeded on startup.
       ADMIN_USERNAME: ${ADMIN_USERNAME:?set ADMIN_USERNAME in .env}
@@ -29,7 +30,7 @@ services:
       LOGIN_WINDOW_SECONDS: ${LOGIN_WINDOW_SECONDS:-300}
     volumes:
       - /:/host:ro
-      # Persists the user, active sessions and the 90-day metrics history across restarts.
+      # Persists the user, active sessions and the metrics history across restarts.
       - dashboard-data:/data
 
 volumes:

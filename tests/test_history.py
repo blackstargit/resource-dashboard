@@ -178,6 +178,50 @@ def test_retention():
     assert rows("hist_host")[0]["ts"] == BASE + 89 * DAY
 
 
+def _with_retention(days, fn):
+    from app.core import config
+    saved = config.HISTORY_RETENTION_DAYS
+    config.HISTORY_RETENTION_DAYS = days
+    try:
+        fn()
+    finally:
+        config.HISTORY_RETENTION_DAYS = saved
+
+
+def test_retention_setting():
+    def run():
+        reset()
+        store.write_minute(BASE, minute(cpu=10))
+        store.write_minute(BASE + 20 * DAY, minute(cpu=10))
+        store.rollup(now=BASE + 35 * DAY)   # 35 days old / 15 days old, retention 30
+        assert [r["ts"] for r in rows("hist_host")] == [BASE + 20 * DAY]
+    _with_retention(30, run)
+
+
+def test_all_range():
+    assert store._range("all") == (7776000, 21600)
+    def run():
+        span, bucket = store._range("all")
+        assert span == 30 * DAY and bucket % 900 == 0 and span / bucket <= 360
+    _with_retention(30, run)
+    _with_retention(1, lambda: store._range("all")[1] == 900 or (_ for _ in ()).throw(AssertionError))
+
+
+def test_fine_window_follows_retention():
+    def run():
+        reset()
+        for t in (BASE, BASE + 2 * DAY):
+            store.write_minute(t, minute(cpu=10))
+        store.rollup(now=BASE + 2 * DAY + 3600)   # BASE is 2 days old: not folded to 900 s (fine window = retention = 3 days)
+        assert [(r["res"], r["ts"]) for r in rows("hist_host")] == [(60, BASE), (60, BASE + 2 * DAY)]
+    _with_retention(3, run)
+
+
+def test_response_has_retention_days():
+    reset()
+    assert store.query_history("all", BASE, 1, 1)["retention_days"] == 90
+
+
 def test_query_mixed_resolution():
     # one 900-s row at cpu 20 + fifteen 60-s rows at cpu 40, same 1800-s bucket -> 30
     reset()

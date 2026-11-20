@@ -55,6 +55,9 @@ def parse_project_map(raw: str) -> dict[str, str]:
     return {k.strip(): v.strip() for k, v in pairs if k.strip() and v.strip()}
 
 
+# How long metrics history is kept (days, >= 1). The 1-minute window is min(7, this).
+HISTORY_RETENTION_DAYS: int = max(1, int(os.getenv("HISTORY_RETENTION_DAYS", "90")))
+
 # Merge processes into named projects: cgroup name -> project name.
 PROJECT_MAP: dict[str, str] = parse_project_map(os.getenv("PROJECT_MAP", ""))
 

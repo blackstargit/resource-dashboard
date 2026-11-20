@@ -17,7 +17,7 @@ from app.history.store import query_history, query_processes
 
 router = APIRouter(prefix=f"{API_V1_PREFIX}/history")
 
-Range = Literal["1h", "24h", "7d", "30d", "90d"]
+Range = Literal["1h", "24h", "7d", "30d", "all"]
 
 
 def _gpu_count() -> int:

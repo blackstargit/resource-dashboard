@@ -15,22 +15,19 @@ Only TLS fixes that -- see README "Serving over plain HTTP".
 """
 import hashlib
 import hmac
-import os
 import secrets
-import sqlite3
 import time
-from contextlib import contextmanager
 
 from app.core.config import (
     ADMIN_PASSWORD,
     ADMIN_USERNAME,
-    DB_PATH,
     LOGIN_MAX_FAILURES,
     LOGIN_WINDOW_SECONDS,
     PBKDF2_ITERATIONS,
     SESSION_TTL_SECONDS,
     SIGNATURE_WINDOW_SECONDS,
 )
+from app.core.db import connect as _db
 from app.core.logging import get_logger
 
 logger = get_logger("core.auth")
@@ -48,19 +45,6 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires_at REAL NOT NULL
 );
 """
-
-
-@contextmanager
-def _db():
-    """Yield a short-lived connection. New per call so any thread can use it."""
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)) or ".", exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        yield conn
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def init_db() -> None:

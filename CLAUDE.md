@@ -102,6 +102,8 @@ Full guide: [RUN.md](RUN.md). Deployment is Docker only; running natively is for
 
 **Collectors** (`app/collectors/`) are each capability-checked independently. `GET /api/v1/resources/health` reports which work on the host and the frontend degrades panels rather than erroring (e.g. no NVIDIA GPU). GPU uses `pynvml`; Windows also lists non-NVIDIA GPUs via WMI (name/VRAM only). Network reports raw bytes/sec RX/TX.
 
+**History.** A sampler thread (`app/history/sampler.py`) takes a sample every 10 s and writes 1-min rows into the existing SQLite `DB_PATH` (tables `hist_*`); hourly, rows older than 7 d roll up to 15-min, and everything is dropped after 90 d. Processes are attributed to projects via their cgroups; `PROJECT_MAP` maps names and `DOCKER_CONTAINERS_DIR` locates container metadata (both passed through `docker-compose.yml`). Served by `GET /api/v1/history` and `/history/processes`.
+
 **The container monitors the host, not itself.** `docker-compose.yml` runs `pid: host` and `network_mode: host`, and bind-mounts host `/` read-only at `/host` (`DISK_PATH=/host`). That's why `ALLOW_PROCESS_KILL` (the one destructive endpoint, `DELETE /api/v1/resources/processes/{pid}`) defaults to `false` — enabling it lets the browser SIGTERM real host processes.
 
 **Config** is centralized in `app/core/config.py`, read from `.env` via `python-dotenv`, defaults matching `.env.example`. No per-environment settings; Docker overrides via `docker-compose.yml`'s `environment:` block. A new env var is only tunable in Docker if it's also passed through there.

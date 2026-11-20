@@ -19,7 +19,7 @@ from app.core.logging import get_logger, setup_logging
 from app.history.sampler import start_sampler
 from app.history.store import init_history
 from app.routers import auth as auth_router
-from app.routers import resources, stream
+from app.routers import history, resources, stream
 
 logger = get_logger("app")
 
@@ -89,6 +89,7 @@ def create_app() -> FastAPI:
     # -- Routers --------------------------------------------------------------
     app.include_router(auth_router.router)
     app.include_router(resources.router)
+    app.include_router(history.router)
     app.include_router(stream.router)
 
     # -- Frontend (SPA) -------------------------------------------------------

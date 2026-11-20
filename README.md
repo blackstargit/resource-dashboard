@@ -158,6 +158,8 @@ All `/api/` endpoints below require a valid request signature and return `401` w
 - `GET /api/v1/resources/stats/stream`: Real-time resource stats stream (Server-Sent Events). Query param `interval` (seconds, clamped 0.1–10, default 1.0) sets the push rate.
 - `GET /api/v1/resources/health`: Health check — reports which collectors (`cpu_monitoring`, `ram_monitoring`, `disk_monitoring`, `gpu_monitoring`) are available on this host
 - `GET /api/v1/resources/processes`: Top processes. Query params `limit` (1–100, default 25) and `sort_by` (`cpu` | `memory` | `gpu_memory`)
+- `GET /api/v1/history`: Stored host and per-project usage. Query param `range` (`1h` | `24h` | `7d` | `30d` | `90d`, default `24h`); `422` otherwise
+- `GET /api/v1/history/processes`: Per-process usage for one project. Query params `range` (as above) and `project` (required, max 128 chars)
 - `DELETE /api/v1/resources/processes/{pid}`: Terminate a process by PID (SIGTERM). Returns 404 if the PID doesn't exist, 403 if permission is denied or the PID is the backend's own process
 
 ## Frontend

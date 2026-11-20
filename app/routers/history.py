@@ -1,23 +1,31 @@
 """
 app/routers/history.py
 ======================
-REST endpoints for stored resource history (host and per-project usage).
+REST endpoints for stored resource history (host and per-project usage)
+and the project rules that relabel it.
 
 All routes are prefixed at /api/v1/history.
 """
 import time
-from typing import Literal
+from typing import Annotated, Literal
 
 import psutil
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query, Response
+from pydantic import BaseModel, StringConstraints
 
 from app.collectors.gpu import get_gpu_stats
 from app.core.config import API_V1_PREFIX
-from app.history.store import query_history, query_processes
+from app.history.store import add_rule, delete_rule, list_rules, query_history, query_processes
 
 router = APIRouter(prefix=f"{API_V1_PREFIX}/history")
 
 Range = Literal["1h", "24h", "7d", "30d", "all"]
+
+
+class RuleIn(BaseModel):
+    kind: Literal["group", "command"]
+    match: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    project: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 
 
 def _gpu_count() -> int:
@@ -36,3 +44,22 @@ def get_history_processes(range: Range = "24h", project: str = Query(max_length=
     """Per-process usage for one project over the given range."""
     procs = query_processes(range, project, time.time(), psutil.cpu_count() or 1)
     return {"project": project, "processes": procs}
+
+
+@router.get("/rules")
+def get_rules():
+    """All project rules (group rules relabel history; command rules apply to new samples)."""
+    return list_rules()
+
+
+@router.post("/rules")
+def post_rule(rule: RuleIn):
+    """Add a rule, or change the project of the existing (kind, match) rule."""
+    return add_rule(rule.kind, rule.match, rule.project)
+
+
+@router.delete("/rules/{rule_id}", status_code=204)
+def remove_rule(rule_id: int):
+    if not delete_rule(rule_id):
+        raise HTTPException(404, "No such rule")
+    return Response(status_code=204)

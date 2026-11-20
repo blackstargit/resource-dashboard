@@ -13,6 +13,8 @@ from typing import Any, Dict
 
 from app.core.logging import get_logger
 from app.collectors.gpu import NVML_AVAILABLE, get_gpu_process_info
+from app.history.projects import describe, read_cmdline
+from app.history.store import list_rules
 
 logger = get_logger("collectors.processes")
 
@@ -112,8 +114,18 @@ def get_top_processes(limit: int = 25, sort_by: str = "cpu") -> Dict[str, Any]:
 
     processes.sort(key=sort_key, reverse=True)
 
+    # Project info only for the returned rows: cgroup + cmdline reads are per-pid I/O.
+    top = processes[:limit]
+    rules = list_rules()
+    for p in top:
+        try:
+            cmd = read_cmdline(_process_cache[p["pid"]])
+        except (KeyError, psutil.Error):
+            cmd = p["name"]
+        p.update(describe(p["pid"], cmd, rules), cmdline=cmd[:300])
+
     return {
-        "processes": processes[:limit],
+        "processes": top,
         "total_shown": min(len(processes), limit),
         "sort_by": sort_by,
         "gpu_available": NVML_AVAILABLE,

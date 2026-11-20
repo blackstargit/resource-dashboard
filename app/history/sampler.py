@@ -5,6 +5,10 @@ Background thread: every SAMPLE_SECONDS it measures the host (CPU, RAM,
 network, GPUs) and attributes process usage to projects; once a minute it
 aggregates the buffered samples (average + peak) and writes them to the store.
 
+A process's stored project is its longest matching command rule, else its
+cgroup group (group rules are applied at query time, not here). Command rules
+are re-read once a minute and only affect data sampled after the change.
+
 It keeps its own psutil baselines and never calls the live-stream collectors,
 whose delta state belongs to the stream. The thread is the only writer of
 that state.
@@ -18,8 +22,8 @@ import psutil
 
 from app.collectors.gpu import get_gpu_process_info, get_gpu_process_util, get_gpu_stats
 from app.core.logging import get_logger
-from app.history.projects import resolve_project
-from app.history.store import TOP_PROCESSES_PER_PROJECT, MinuteRows, init_history, rollup, write_minute
+from app.history.projects import command_project, read_cmdline, resolve_project
+from app.history.store import TOP_PROCESSES_PER_PROJECT, MinuteRows, list_rules, rollup, write_minute
 
 logger = get_logger("history.sampler")
 
@@ -96,12 +100,26 @@ class _Collector:
         self.cpu_times = psutil.cpu_times()
         self.net = psutil.net_io_counters()
         self.t = time.time()
-        self.procs: dict[int, tuple[psutil.Process, str]] = {}   # pid -> (handle, project)
+        # pid -> (handle, cmdline, group, project); cmdline and group are read once per pid
+        self.procs: dict[int, tuple[psutil.Process, str, str, str]] = {}
         self.cpus = psutil.cpu_count() or 1
+        self.command_rules: list[dict] = []
+        self.rules_t = 0.0
+
+    def reload_rules(self) -> None:
+        """Re-read command rules; on change, re-attribute cached pids (handles and baselines kept)."""
+        rules = [r for r in list_rules() if r["kind"] == "command"]
+        if rules != self.command_rules:
+            self.command_rules = rules
+            self.procs = {pid: (proc, cmd, group, command_project(cmd, rules) or group)
+                          for pid, (proc, cmd, group, _) in self.procs.items()}
 
     def collect(self) -> Sample:
         now = time.time()
         dt = max(now - self.t, 1e-6)
+        if now - self.rules_t >= 60:
+            self.reload_rules()
+            self.rules_t = now
 
         ct = psutil.cpu_times()
         def idle_total(c):  # guest time is already inside user, so don't count it twice
@@ -131,8 +149,10 @@ class _Collector:
         for pid in live:
             try:
                 if pid not in self.procs:
-                    self.procs[pid] = (psutil.Process(pid), resolve_project(pid))
-                proc, project = self.procs[pid]
+                    proc = psutil.Process(pid)
+                    cmd, group = read_cmdline(proc), resolve_project(pid)
+                    self.procs[pid] = (proc, cmd, group, command_project(cmd, self.command_rules) or group)
+                proc, _, _, project = self.procs[pid]
                 with proc.oneshot():
                     pcpu = proc.cpu_percent(None) / self.cpus
                     rss = proc.memory_info().rss / 1024**2

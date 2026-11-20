@@ -443,6 +443,54 @@ def test_sampler_tick_survives_exception():
         sampler._Collector, sampler.SAMPLE_SECONDS, sampler.write_minute, sampler.rollup = saved
 
 
+CMD_RULES = [dict(id=1, kind="command", match="serve.py", project="web"),
+             dict(id=2, kind="command", match="python serve.py --api", project="api"),
+             dict(id=3, kind="group", match="user-1000", project="mine")]
+
+
+def test_command_project_longest_match():
+    from app.history.projects import command_project
+    assert command_project("python serve.py --api --port 1", CMD_RULES) == "api"
+    assert command_project("node serve.py", CMD_RULES) == "web"
+    assert command_project("bash", CMD_RULES) is None
+    assert command_project("user-1000", CMD_RULES) is None     # group rules never match commands
+
+
+def test_describe_precedence():
+    from app.history import projects
+    saved = projects.resolve_project
+    projects.resolve_project = lambda pid: "user-1000"
+    try:
+        assert projects.describe(1, "node serve.py", CMD_RULES) == {"group": "user-1000", "project": "web"}
+        assert projects.describe(1, "bash", CMD_RULES) == {"group": "user-1000", "project": "mine"}
+        assert projects.describe(1, "bash", CMD_RULES[:2]) == {"group": "user-1000", "project": "user-1000"}
+    finally:
+        projects.resolve_project = saved
+
+
+def test_sampler_command_rules_reresolve():
+    import psutil
+    from app.history import sampler
+    reset()
+    me = os.getpid()
+    cmd = " ".join(psutil.Process(me).cmdline())
+    c = sampler._Collector()
+    c.collect()
+    group = c.procs[me][-1]
+    assert group != "selftest"
+    store.add_rule("command", cmd, "selftest")
+    c.reload_rules()                                          # the once-a-minute seam
+    assert c.procs[me][-1] == "selftest"
+    s = c.collect()
+    assert "selftest" in s.projects and c.procs[me][-1] == "selftest"
+    fresh = sampler._Collector()                              # new pid under an existing rule
+    fresh.collect()
+    assert fresh.procs[me][-1] == "selftest"
+    store.delete_rule(store.list_rules()[0]["id"])
+    c.reload_rules()
+    assert c.procs[me][-1] == group
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

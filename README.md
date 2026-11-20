@@ -11,6 +11,7 @@ A real-time system resource monitoring dashboard, tracking CPU, RAM, Disk, GPU u
 - **Live metrics** — CPU (overall + per-core, plus current/max frequency), RAM, disk usage & I/O, and multi-GPU stats (load, VRAM, temperature), all pushed over SSE at an adjustable interval.
 - **Process manager** — sortable top-process list (by CPU, memory, or GPU memory) with per-process GPU VRAM attribution, filterable by name/PID.
 - **Kill processes from the UI** — terminate a runaway process (SIGTERM) directly from the process table. The backend refuses to kill itself.
+- **Usage history** — per-project CPU, RAM and GPU usage over time (1 h to all retained history). Processes are grouped by cgroup (Docker compose project, systemd unit, `user-<uid>`, `system`); project rules rename or merge them. A **group** rule maps a group to a project and relabels all history, past included. A **command** rule maps processes whose command line contains its text to a project; it applies to data sampled after it is added, and the longest matching command rule wins. A process's project is: command rule, else group rule, else its group.
 - **System info** — uptime, boot time, and battery status (on laptops).
 - **Self-monitoring** — the dashboard reports its own CPU/memory/thread usage, so you can see the observer's own footprint.
 - **Capability-aware** — the health endpoint reports which collectors (CPU/RAM/disk/GPU) are actually available on the host, and the UI degrades gracefully (e.g. "unavailable" GPU panels) when they aren't.
@@ -65,7 +66,7 @@ The container monitors the **host** machine, not itself: it shares the host's PI
 │   ├── app.py              # FastAPI factory: auth middleware, routers, SPA mount
 │   ├── collectors/         # cpu, ram, disk, gpu, network, processes, system
 │   ├── core/               # config (env), auth (HMAC signing scheme), db (SQLite connect), logging
-│   ├── history/            # projects (pid → project), store (90-day tables), sampler (thread)
+│   ├── history/            # projects (pid → group, rules), store (hist_* tables, rules), sampler (thread)
 │   └── routers/            # auth, resources, stream (SSE), history
 ├── tests/                  # test_auth, test_history self-checks (plain scripts)
 ├── frontend/               # React dashboard (git submodule)
@@ -89,13 +90,14 @@ Available environment variables (see `.env.example`):
 - `HOST`: Server host (default: 127.0.0.1)
 - `DISK_PATH`: Filesystem path to report disk usage for (default: `/`). In Docker this points at the bind-mounted host root (`/host`).
 - `ADMIN_USERNAME` / `ADMIN_PASSWORD`: The one dashboard user. Required (min 12 characters). Seeded into SQLite on startup.
-- `DB_PATH`: SQLite file holding the user, active sessions and the 90-day metrics history (default: `data/dashboard.db`; `/data/dashboard.db` on the `dashboard-data` volume in Docker).
+- `DB_PATH`: SQLite file holding the user, active sessions and the metrics history (default: `data/dashboard.db`; `/data/dashboard.db` on the `dashboard-data` volume in Docker).
 - `SESSION_TTL_SECONDS`: Session lifetime (default: 604800 — 7 days).
 - `PBKDF2_ITERATIONS`: Password-derivation cost (default: 300000). Also the cost an eavesdropper pays per password guess, so higher is safer — but the browser computes it too, so it is a UX trade (~1s on a laptop). Changing it requires re-seeding.
 - `SIGNATURE_WINDOW_SECONDS`: How far a client clock may drift from the server before requests are refused (default: 120).
 - `LOGIN_MAX_FAILURES` / `LOGIN_WINDOW_SECONDS`: Failed logins per IP before a lockout (default: 5 per 300s).
 - `ALLOW_PROCESS_KILL`: Allow terminating host processes from the browser (default: `false`).
-- `PROJECT_MAP`: Merge process groups into named projects for the history, as `name=project` pairs (default: empty), e.g. `llama-server=omnibreach,server=omnibreach`.
+- `HISTORY_RETENTION_DAYS`: Days of metrics history to keep (default: 90, min 1); the `all` range covers this span. The 1-minute window stays 7 days.
+- `PROJECT_MAP` is gone; recreate those mappings as group rules in the UI.
 - `DOCKER_CONTAINERS_DIR`: Where Docker container metadata is read to name containers by compose project (default: `/var/lib/docker/containers`; `/host/var/lib/docker/containers` in Docker).
 
 ## Authentication
@@ -161,9 +163,12 @@ All `/api/` endpoints below require a valid request signature and return `401` w
 - `GET /api/v1/resources/stats`: Current snapshot of all resource stats — CPU, RAM, disk, GPUs, backend process, system (JSON)
 - `GET /api/v1/resources/stats/stream`: Real-time resource stats stream (Server-Sent Events). Query param `interval` (seconds, clamped 0.1–10, default 1.0) sets the push rate.
 - `GET /api/v1/resources/health`: Health check — reports which collectors (`cpu_monitoring`, `ram_monitoring`, `disk_monitoring`, `gpu_monitoring`) are available on this host
-- `GET /api/v1/resources/processes`: Top processes. Query params `limit` (1–100, default 25) and `sort_by` (`cpu` | `memory` | `gpu_memory`)
-- `GET /api/v1/history`: Stored host and per-project usage. Query param `range` (`1h` | `24h` | `7d` | `30d` | `90d`, default `24h`); `422` otherwise
+- `GET /api/v1/resources/processes`: Top processes. Query params `limit` (1–100, default 25) and `sort_by` (`cpu` | `memory` | `gpu_memory`). Each row includes its `group`, effective `project` (rules applied) and `cmdline` (≤ 300 chars)
+- `GET /api/v1/history`: Stored host and per-project usage. Query param `range` (`1h` | `24h` | `7d` | `30d` | `all`, default `24h`); `422` otherwise. Group rules are applied; the response includes `retention_days`
 - `GET /api/v1/history/processes`: Per-process usage for one project. Query params `range` (as above) and `project` (required, max 128 chars)
+- `GET /api/v1/history/rules`: Project rules, as `[{id, kind, match, project}]`
+- `POST /api/v1/history/rules`: `{"kind": "group" | "command", "match", "project"}` (`match` 1–200 chars, `project` 1–64, both trimmed) → the rule; re-posting an existing `kind` + `match` changes its project. `422` on invalid input
+- `DELETE /api/v1/history/rules/{rule_id}`: `204`, or `404` if there's no such rule
 - `DELETE /api/v1/resources/processes/{pid}`: Terminate a process by PID (SIGTERM). Returns 404 if the PID doesn't exist, 403 if permission is denied or the PID is the backend's own process
 
 ## Frontend

@@ -4,9 +4,14 @@ app/history/projects.py
 Map a host PID to a project name via its cgroup, so usage can be grouped.
 Docker containers resolve to their compose project (or container name);
 systemd services to the unit name; everything else to user-<uid> / system.
+That cgroup name is the process's "group"; rules (store.hist_rules) can map
+it, or a command line, to another project name.
 """
 import json
 import re
+
+import psutil
+
 from app.core import config
 
 _DOCKER_SCOPE = re.compile(r"^docker-([0-9a-f]{64})\.scope$")
@@ -61,3 +66,24 @@ def resolve_project(pid: int) -> str:
     if kind == "docker":
         name = _docker_name(name)
     return name
+
+
+def read_cmdline(proc: psutil.Process) -> str:
+    """Full command line; the process name when it's unreadable or empty (kernel threads)."""
+    try:
+        return " ".join(proc.cmdline()) or proc.name()
+    except psutil.AccessDenied:
+        return proc.name()
+
+
+def command_project(cmdline: str, rules: list[dict]) -> str | None:
+    """Project of the longest command rule whose match is a substring of cmdline."""
+    hits = [r for r in rules if r["kind"] == "command" and r["match"] in cmdline]
+    return max(hits, key=lambda r: len(r["match"]))["project"] if hits else None
+
+
+def describe(pid: int, cmdline: str, rules: list[dict]) -> dict:
+    """Group and effective project: command rule, then group rule, then the group itself."""
+    group = resolve_project(pid)
+    by_group = next((r["project"] for r in rules if r["kind"] == "group" and r["match"] == group), None)
+    return {"group": group, "project": command_project(cmdline, rules) or by_group or group}

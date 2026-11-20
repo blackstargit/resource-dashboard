@@ -47,3 +47,16 @@ FRONTEND_DIST: Path = BASE_DIR / "frontend" / "dist"
 # Root filesystem to report disk usage for. In Docker this is set to the
 # path where the host's root filesystem is bind-mounted (see docker-compose.yml).
 DISK_PATH: str = os.getenv("DISK_PATH", "/")
+
+# ── History: project attribution ──────────────────────────────────────────────
+def parse_project_map(raw: str) -> dict[str, str]:
+    """'a=b, c=d' -> {'a': 'b', 'c': 'd'}; entries without '=' are ignored."""
+    pairs = (item.split("=", 1) for item in raw.split(",") if "=" in item)
+    return {k.strip(): v.strip() for k, v in pairs if k.strip() and v.strip()}
+
+
+# Merge processes into named projects: cgroup name -> project name.
+PROJECT_MAP: dict[str, str] = parse_project_map(os.getenv("PROJECT_MAP", ""))
+
+# Where Docker keeps per-container metadata (in Docker: under the /host mount).
+DOCKER_CONTAINERS_DIR: str = os.getenv("DOCKER_CONTAINERS_DIR", "/var/lib/docker/containers")

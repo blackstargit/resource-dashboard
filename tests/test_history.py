@@ -34,6 +34,31 @@ def test_concurrent_writes():
         assert c.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 400
 
 
+from app.history.projects import parse_cgroup, parse_project_map, resolve_project  # noqa: E402
+
+ID = "3c7a047fac34286d92ed7b21969ea8e3fb22a55ac7156ae816a1f33f172e33ad"
+
+
+def test_parse_cgroup():
+    assert parse_cgroup(f"0::/../docker-{ID}.scope\n") == ("docker", ID)
+    assert parse_cgroup(f"0::/system.slice/docker-{ID}.scope\n") == ("docker", ID)
+    assert parse_cgroup(f"12:pids:/docker/{ID}\n0::/\n") == ("docker", ID)
+    assert parse_cgroup("0::/../llama-server.service\n") == ("unit", "llama-server")
+    assert parse_cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n") == ("user", "user-1000")
+    assert parse_cgroup("0::/../../init.scope\n") == ("system", "system")
+    assert parse_cgroup("0::/\n") == ("system", "system")
+
+
+def test_parse_project_map():
+    assert parse_project_map("llama-server=omnibreach, server=omnibreach") == {"llama-server": "omnibreach", "server": "omnibreach"}
+    assert parse_project_map("") == {}
+    assert parse_project_map("junk,a=b") == {"a": "b"}
+
+
+def test_resolve_missing_pid():
+    assert resolve_project(2**22 + 12345) == "other"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

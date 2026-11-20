@@ -17,6 +17,9 @@ from app.core import config
 _DOCKER_SCOPE = re.compile(r"^docker-([0-9a-f]{64})\.scope$")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _USER_SLICE = re.compile(r"^user-(\d+)\.slice$")
+_SECRET = re.compile(r"pass|token|key|secret|auth|cred", re.I)
+_URL_CRED = re.compile(r"(://[^\s/:@]+):[^\s/@]+@")
+MASK = "***"
 
 # ponytail: unbounded id cache, fine for a handful of containers
 _docker_names: dict[str, str] = {}
@@ -58,6 +61,7 @@ def _docker_name(cid: str) -> str:
 
 
 def resolve_project(pid: int) -> str:
+    """The pid's cgroup group (not its final project: rules are applied by the caller)."""
     try:
         with open(f"/proc/{pid}/cgroup") as f:
             kind, name = parse_cgroup(f.read())
@@ -76,8 +80,26 @@ def read_cmdline(proc: psutil.Process) -> str:
         return proc.name()
 
 
+def redact_cmdline(cmd: str, limit: int = 300) -> str:
+    """Mask likely secrets before a cmdline leaves the backend, then truncate.
+    Masks values of secret-looking flags (`--flag v`, `--flag=v`, `-p v`), secret-looking
+    NAME=value pairs and URL passwords. Rules always match the raw cmdline, never this."""
+    # ponytail: name heuristic; secrets in positional args or innocuous-named flags still show
+    out, mask_next = [], False
+    for tok in _URL_CRED.sub(rf"\1:{MASK}@", cmd).split(" "):
+        name, eq, _ = tok.partition("=")
+        if mask_next and tok and not tok.startswith("-"):
+            tok = MASK
+        elif eq and _SECRET.search(name):
+            tok = f"{name}={MASK}"
+        mask_next = tok.startswith("-") and not eq and (tok == "-p" or bool(_SECRET.search(tok)))
+        out.append(tok)
+    return " ".join(out)[:limit]
+
+
 def command_project(cmdline: str, rules: list[dict]) -> str | None:
-    """Project of the longest command rule whose match is a substring of cmdline."""
+    """Project of the longest command rule whose match is a substring of cmdline.
+    On equal length, the first rule in list_rules() (kind, match) order wins."""
     hits = [r for r in rules if r["kind"] == "command" and r["match"] in cmdline]
     return max(hits, key=lambda r: len(r["match"]))["project"] if hits else None
 

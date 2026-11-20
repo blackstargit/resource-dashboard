@@ -8,12 +8,13 @@ requests so that cpu_percent() has a meaningful prior-interval baseline
 (first call always returns 0.0 — subsequent calls return real deltas).
 """
 import os
+import sqlite3
 import time
 from typing import Any, Dict
 
 from app.core.logging import get_logger
 from app.collectors.gpu import NVML_AVAILABLE, get_gpu_process_info
-from app.history.projects import describe, read_cmdline
+from app.history.projects import describe, read_cmdline, redact_cmdline
 from app.history.store import list_rules
 
 logger = get_logger("collectors.processes")
@@ -116,13 +117,18 @@ def get_top_processes(limit: int = 25, sort_by: str = "cpu") -> Dict[str, Any]:
 
     # Project info only for the returned rows: cgroup + cmdline reads are per-pid I/O.
     top = processes[:limit]
-    rules = list_rules()
+    try:
+        rules = list_rules()
+    except sqlite3.Error:
+        logger.exception("reading project rules failed; live list shows groups only")
+        rules = []
     for p in top:
         try:
             cmd = read_cmdline(_process_cache[p["pid"]])
         except (KeyError, psutil.Error):
             cmd = p["name"]
-        p.update(describe(p["pid"], cmd, rules), cmdline=cmd[:300])
+        # Rules match the raw cmdline; only the redacted form leaves the backend (plain HTTP).
+        p.update(describe(p["pid"], cmd, rules), cmdline=redact_cmdline(cmd))
 
     return {
         "processes": top,

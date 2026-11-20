@@ -476,11 +476,12 @@ def test_sampler_command_rules_reresolve():
     cmd = " ".join(psutil.Process(me).cmdline())
     c = sampler._Collector()
     c.collect()
-    group = c.procs[me][-1]
+    group, h = c.procs[me][-1], c.procs[me][0]
     assert group != "selftest"
     store.add_rule("command", cmd, "selftest")
     c.reload_rules()                                          # the once-a-minute seam
     assert c.procs[me][-1] == "selftest"
+    assert c.procs[me][0] is h                                # handle (cpu_percent baseline) kept
     s = c.collect()
     assert "selftest" in s.projects and c.procs[me][-1] == "selftest"
     fresh = sampler._Collector()                              # new pid under an existing rule
@@ -489,6 +490,20 @@ def test_sampler_command_rules_reresolve():
     store.delete_rule(store.list_rules()[0]["id"])
     c.reload_rules()
     assert c.procs[me][-1] == group
+
+
+def test_redact_cmdline():
+    from app.history.projects import redact_cmdline as r
+    assert r("python main.py") == "python main.py"
+    assert r("app --password hunter2 --port 80") == "app --password *** --port 80"
+    assert r("app --api-key=abc123 -v") == "app --api-key=*** -v"
+    assert r("app --Auth-Token XYZ") == "app --Auth-Token ***"
+    assert r("mysql -p s3cret -h db") == "mysql -p *** -h db"
+    assert r("env DB_PASSWORD=x GITHUB_TOKEN=y PATH=/bin run") == "env DB_PASSWORD=*** GITHUB_TOKEN=*** PATH=/bin run"
+    assert r("worker --broker redis://user:pw@host:6379/0") == "worker --broker redis://user:***@host:6379/0"
+    assert r("app --token --verbose") == "app --token --verbose"   # next token is a flag, not a value
+    assert r("app " + "a" * 400) == ("app " + "a" * 400)[:300]
+    assert r("x " * 200 + "--secret " + "s" * 50) == ("x " * 200 + "--secret ***")[:300]
 
 
 if __name__ == "__main__":

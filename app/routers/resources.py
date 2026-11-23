@@ -54,8 +54,12 @@ async def resource_health_check():
 
 
 @router.get("/processes")
-async def get_process_list(limit: int = 25, sort_by: str = "cpu"):
-    """Return the top N processes sorted by cpu, memory, or gpu_memory."""
+def get_process_list(limit: int = 25, sort_by: str = "cpu"):
+    """Return the top N processes sorted by cpu, memory, or gpu_memory.
+
+    Plain `def` on purpose: the process walk, cgroup/cmdline reads and `list_rules()`
+    (SQLite) are blocking, so FastAPI runs this in its threadpool, off the event loop.
+    """
     if sort_by not in ("cpu", "memory", "gpu_memory"):
         sort_by = "cpu"
     limit = max(1, min(100, limit))

@@ -46,7 +46,7 @@ docker compose logs -f
 ```
 
 - **Change the password / any `.env` value:** edit `.env`, then rerun the `up -d` command above. The container only reads `.env` when it is created, and the user is re-seeded on startup. A password change logs out every session.
-- **Data:** the user, sessions and the 90-day metrics history live in the `dashboard-data` volume (`/data/dashboard.db`). `docker compose down` keeps it; `down -v` deletes it — the user is re-seeded from `.env` on the next start, but the history is gone.
+- **Data:** the user, sessions and the metrics history (kept for `HISTORY_RETENTION_DAYS`, default 90) live in the `dashboard-data` volume (`/data/dashboard.db`). `docker compose down` keeps it; `down -v` deletes it — the user is re-seeded from `.env` on the next start, but the history is gone.
 - **Process kill:** `ALLOW_PROCESS_KILL=true` in `.env` lets the browser SIGTERM real host processes (the container shares the host PID namespace). Leave it `false` unless needed.
 
 ---

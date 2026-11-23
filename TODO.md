@@ -28,6 +28,11 @@ the submodule pointer here):
   Tailwind import and the Google Fonts import); fold both into `styles.css` and
   drop the two extra imports in `src/main.tsx`.
 
+### Live process table clipped at phone width `[later]`
+
+At 390 px the live process table's filter tabs and CPU% column are clipped
+inside the card (pre-existing, not from the history work).
+
 ### Pin the uv image in the Dockerfile `[optional]`
 
 `COPY --from=ghcr.io/astral-sh/uv:latest` makes builds non-reproducible; pin a

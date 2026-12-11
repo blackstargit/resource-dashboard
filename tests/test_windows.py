@@ -209,6 +209,10 @@ def test_access_log_filter_hides_process_polling():
     assert flt.filter(_rec("GET", "/api/v1/resources/processes?sort_by=cpu&limit=25", 401))
     assert flt.filter(_rec("GET", "/api/v1/resources/processes", 500))
     assert flt.filter(_rec("DELETE", "/api/v1/resources/processes/1234", 200))
+    assert not flt.filter(_rec("GET", "/api/v1/nodes/local/processes?limit=75", 200))
+    assert flt.filter(_rec("GET", "/api/v1/nodes/local/processes?limit=75", 401))
+    assert flt.filter(_rec("DELETE", "/api/v1/nodes/local/processes?limit=75", 200))
+    assert flt.filter(_rec("DELETE", "/api/v1/nodes/local/processes/1234", 200))
     assert flt.filter(_rec("GET", "/api/v1/history?range=24h", 200))
 
 
@@ -280,6 +284,170 @@ def test_win_tray_controller_and_icon():
     finally:
         ctrl.stop()
     assert ctrl.status_text == "Stopped", ctrl.status_text
+
+
+def test_desktop_server_controller_profile_and_widget_lifecycle():
+    from app.desktop import DesktopWidget, ServerController, WidgetManager
+
+    class _DummyWidget(DesktopWidget):
+        widget_id = "dummy_badge"
+        label = "Dummy Badge"
+
+        def __init__(self) -> None:
+            self._visible = False
+            self.hubs: list = []
+            self.stop_calls = 0
+
+        def is_visible(self) -> bool:
+            return self._visible
+
+        def start(self, hub) -> None:
+            self.hubs.append(hub)
+
+        def stop(self) -> None:
+            self.stop_calls += 1
+
+        def show(self) -> None:
+            self._visible = True
+
+        def hide(self) -> None:
+            self._visible = False
+
+    class _BrokenWidget(DesktopWidget):
+        widget_id = "broken_badge"
+        label = "Broken Badge"
+
+        def is_visible(self) -> bool:
+            return False
+
+        def start(self, hub) -> None:
+            raise RuntimeError("boom start")
+
+        def stop(self) -> None:
+            raise RuntimeError("boom stop")
+
+        def show(self) -> None:
+            raise RuntimeError("boom show")
+
+        def hide(self) -> None:
+            raise RuntimeError("boom hide")
+
+    wm = WidgetManager()
+    broken = _BrokenWidget()
+    dummy = _DummyWidget()
+    wm.register(broken)
+    wm.register(dummy)
+    assert [w.widget_id for w in wm.widgets()] == ["broken_badge", "dummy_badge"]
+    assert wm.get("dummy_badge") is dummy
+    assert wm.get("missing") is None
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    ctrl = ServerController(
+        host="127.0.0.1",
+        port=port,
+        on_hub_ready=wm.attach_hub,
+        on_stopping=wm.detach_hub,
+    )
+    assert ctrl.profile == "desktop"
+    assert ctrl.telemetry_hub is None
+
+    def _wait_running() -> None:
+        deadline = time.time() + 8.0
+        while not ctrl.status_text.startswith("Running") and time.time() < deadline:
+            time.sleep(0.1)
+        assert ctrl.status_text.startswith("Running"), ctrl.status_text
+
+    ctrl.start()
+    try:
+        _wait_running()
+        assert ctrl._app is not None
+        assert ctrl._app.state.features.profile == "desktop"
+        assert ctrl._app.state.features.enable_desktop is True
+
+        first_hub = ctrl.telemetry_hub
+        assert first_hub is not None
+        assert dummy.hubs == [first_hub]
+        assert dummy.stop_calls == 0
+
+        assert not dummy.is_visible()
+        assert wm.toggle("dummy_badge") is True
+        assert dummy.is_visible()
+        assert wm.toggle("dummy_badge") is False
+        assert not dummy.is_visible()
+        assert wm.toggle("broken_badge") is False
+        assert wm.toggle("nonexistent") is False
+
+        ctrl.restart()
+        _wait_running()
+        second_hub = ctrl.telemetry_hub
+        assert second_hub is not None
+        assert second_hub is not first_hub
+        assert dummy.stop_calls == 1
+        assert dummy.hubs == [first_hub, second_hub]
+    finally:
+        ctrl.stop()
+
+    assert dummy.stop_calls == 2
+    assert ctrl.telemetry_hub is None
+    assert ctrl.status_text == "Stopped", ctrl.status_text
+
+
+def test_telemetry_hub_idle_and_fanout():
+    from app.collectors.registry import CollectorRegistry, CollectorSpec
+    from app.core.telemetry import TelemetryHub
+
+    counter = {"n": 0}
+
+    def _fake_cpu():
+        counter["n"] += 1
+        return {"usage_percent": float(counter["n"])}
+
+    reg = CollectorRegistry()
+    reg.register(
+        CollectorSpec(
+            name="cpu",
+            collect=_fake_cpu,
+            available=lambda: True,
+            capability_key="cpu_monitoring",
+        )
+    )
+
+    hub = TelemetryHub(registry=reg, node_id="test-node")
+    assert not hub.is_running()
+    assert hub.subscriber_count() == 0
+
+    sub1 = hub.subscribe(interval=0.25)
+    sub2 = hub.subscribe(interval=0.25)
+    try:
+        assert hub.subscriber_count() == 2
+        assert hub.is_running()
+
+        snap1 = sub1.get(timeout=2.0)
+        snap2 = sub2.get(timeout=2.0)
+        assert snap1 is not None and snap2 is not None
+        assert snap1["node_id"] == "test-node"
+        assert snap2["node_id"] == "test-node"
+        assert "cpu" in snap1 and "cpu" in snap2
+        assert "timestamp" in snap1 and "timestamp" in snap2
+
+        hub.unsubscribe(sub1)
+        assert hub.subscriber_count() == 1
+        assert sub1.closed
+        assert hub.is_running()
+
+        hub.unsubscribe(sub2)
+        assert hub.subscriber_count() == 0
+        assert sub2.closed
+
+        deadline = time.time() + 2.0
+        while hub.is_running() and time.time() < deadline:
+            time.sleep(0.05)
+        assert not hub.is_running(), "TelemetryHub producer thread stayed alive after last unsubscribe"
+    finally:
+        hub.stop()
 
 
 if __name__ == "__main__":

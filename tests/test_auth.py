@@ -58,6 +58,17 @@ assert auth.verify_request(sid, *signed("GET", "/api/v1/auth/me"))
 m, p, ts, n, sig = signed("GET", "/api/v1/resources/processes")
 assert not auth.verify_request(sid, "DELETE", "/api/v1/resources/processes/1", ts, n, sig)
 assert not auth.verify_request(sid, m, "/api/v1/resources/other", ts, n, sig)
+assert not auth.verify_request(sid, m, "/api/v1/nodes/local/processes", ts, n, sig)
+
+m, p, ts, n, sig = signed("GET", "/api/v1/nodes/local/processes")
+assert not auth.verify_request(sid, m, "/api/v1/resources/processes", ts, n, sig)
+assert not auth.verify_request(sid, "DELETE", "/api/v1/nodes/local/processes/1", ts, n, sig)
+assert auth.verify_request(sid, m, p, ts, n, sig)
+
+m, p, ts, n, sig = signed("DELETE", "/api/v1/nodes/local/processes/1")
+assert not auth.verify_request(sid, "DELETE", "/api/v1/nodes/local/processes/2", ts, n, sig)
+assert not auth.verify_request(sid, "DELETE", "/api/v1/resources/processes/1", ts, n, sig)
+assert auth.verify_request(sid, m, p, ts, n, sig)
 
 # Replay of a captured signature is refused.
 m, p, ts, n, sig = signed("GET", "/api/v1/auth/me")

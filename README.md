@@ -72,12 +72,13 @@ See [RUN.md](./RUN.md) for prerequisites, frontend build steps, firewall/tunnel 
 ```
 .
 ├── app/
-│   ├── app.py              # FastAPI factory: auth middleware, routers, SPA mount, shutdown event
-│   ├── win_tray.py         # Zero-dependency Win32 system tray launcher (used by tray.py)
-│   ├── collectors/         # cpu, ram, disk, gpu (+ _win_gpu DXGI/PDH), network, processes, system
-│   ├── core/               # config (env), auth (HMAC signing scheme), db (SQLite connect), logging
-│   ├── history/            # projects (pid → group, rules), store (hist_* tables, rules), sampler (thread)
-│   └── routers/            # auth, resources, stream (SSE), history
+│   ├── app.py              # FastAPI factory: feature composition, auth middleware, routers, SPA mount, shutdown event
+│   ├── desktop/            # Windows GUI host: server.py, tray.py, widgets/base.py
+│   ├── win_tray.py         # Compatibility shim re-exporting app.desktop.{server,tray}
+│   ├── collectors/         # registry, cpu, ram, disk, gpu (+ _win_gpu DXGI/PDH), network, processes, system
+│   ├── core/               # config (env, profiles), auth (HMAC signing + middleware), telemetry (hub), db (SQLite), logging
+│   ├── history/            # projects (pid → group, rules), store (nodes, hist_* tables, rules), sampler (thread)
+│   └── routers/            # auth, resources, stream (SSE), history, nodes (/api/v1/nodes/*)
 ├── tests/                  # test_auth, test_history, test_windows self-checks (plain scripts)
 ├── frontend/               # React dashboard (git submodule)
 ├── docs/                   # overview, screenshot
@@ -112,6 +113,10 @@ Available environment variables (see `.env.example`):
 - `DOCKER_CONTAINERS_DIR`: Where Docker container metadata is read to name containers by compose project (default: `/var/lib/docker/containers`; `/host/var/lib/docker/containers` in Docker).
 - `WINDOWS_PROCESS_GROUPING`: Windows process grouping mode — `app` (normalized executable/app name, default) or `user` (`user-<username>`).
 - `LOG_FILE`: Optional rotating UTF-8 log file path (relative paths resolve against the repo root; windowless Windows runs default to `data/dashboard.log`).
+- `NODE_ID`: Canonical node identifier used in multi-node history and `/api/v1/nodes` (default: `local`).
+- `APP_PROFILE`: Composable feature profile — `standalone` (default), `desktop`, `agent` (headless API without UI or history), or `hub`.
+- `ENABLE_HISTORY`: Optional boolean override (`true`/`false`) to enable or disable the history sampler and history endpoints for the active profile.
+- `ENABLE_UI`: Optional boolean override (`true`/`false`) to enable or disable serving the built React frontend for the active profile.
 
 ## Authentication
 
@@ -174,15 +179,22 @@ All `/api/` endpoints below require a valid request signature and return `401` w
 - `POST /api/v1/auth/logout`: Revokes the session server-side
 - `GET /api/v1/auth/me`: `200` if the signature is valid, `401` otherwise — the frontend uses this to decide between the login form and the dashboard
 - `GET /api/v1/resources/stats`: Current snapshot of all resource stats — CPU, RAM, disk, GPUs, backend process, system (JSON)
-- `GET /api/v1/resources/stats/stream`: Real-time resource stats stream (Server-Sent Events). Query param `interval` (seconds, clamped 0.1–10, default 1.0) sets the push rate.
-- `GET /api/v1/resources/health`: Health check — reports which collectors (`cpu_monitoring`, `ram_monitoring`, `disk_monitoring`, `gpu_monitoring`) are available on this host
+- `GET /api/v1/resources/stats/stream`: Real-time resource stats stream (Server-Sent Events). Query param `interval` (seconds, clamped 0.25–10, default 1.0) sets the push rate.
+- `GET /api/v1/resources/health`: Health check — reports `node_id`, active `profile`, enabled `modules` (`auth`, `ui`, `history`, `desktop`, `nodes_api`), and host collector `capabilities` (`cpu_monitoring`, `ram_monitoring`, `disk_monitoring`, `gpu_monitoring`, `network_monitoring`, `process_kill`)
 - `GET /api/v1/resources/processes`: Top processes. Query params `limit` (1–100, default 25), `sort_by` (`cpu` | `memory` | `gpu_memory`), and `search` (optional, max 100 chars — filters all host processes by name or PID before slicing to `limit`, returning `total_matched`). Each row includes its `group`, effective `project` (rules applied) and `cmdline` (≤ 300 chars, likely secrets such as `--password` values, `*_TOKEN=` pairs and URL passwords masked as `***`)
 - `GET /api/v1/history`: Stored host and per-project usage. Query param `range` (`1h` | `24h` | `7d` | `30d` | `all`, default `24h`); `422` otherwise. Group rules are applied; the response includes `retention_days`
 - `GET /api/v1/history/processes`: Per-process usage for one project. Query params `range` (as above) and `project` (required, max 128 chars)
-- `GET /api/v1/history/rules`: Project rules, as `[{id, kind, match, project}]`
+- `GET /api/v1/history/rules`: Project rules, as `[{id, node_id, kind, match, project}]`
 - `POST /api/v1/history/rules`: `{"kind": "group" | "command", "match", "project"}` (`match` 1–200 chars, `project` 1–64, both trimmed) → the rule; re-posting an existing `kind` + `match` changes its project. `422` on invalid input
 - `DELETE /api/v1/history/rules/{rule_id}`: `204`, or `404` if there's no such rule
 - `DELETE /api/v1/resources/processes/{pid}`: Terminate a process by PID (SIGTERM). Returns 404 if the PID doesn't exist, 403 if permission is denied or the PID is the backend's own process
+- `GET /api/v1/nodes`: List the local node first, followed by any remote nodes registered in history (`{"nodes": [...]}`)
+- `GET /api/v1/nodes/{node_id}`: Metadata and online status for a single node (`404` if unknown)
+- Node-scoped telemetry & history (`/api/v1/resources/*` and `/api/v1/history/*` above remain backwards-compatible aliases for the local node):
+  - `GET /api/v1/nodes/{node_id}/stats` and `GET /api/v1/nodes/{node_id}/stats/stream` (`interval` 0.25–10, default 1.0)
+  - `GET /api/v1/nodes/{node_id}/processes` (`limit`, `sort_by`, `search`) and `DELETE /api/v1/nodes/{node_id}/processes/{pid}`
+  - `GET /api/v1/nodes/{node_id}/history` (`range`) and `GET /api/v1/nodes/{node_id}/history/processes` (`range`, `project`)
+  - `GET /api/v1/nodes/{node_id}/history/rules` (effective rules: node-specific override global `'*'`), `POST /api/v1/nodes/{node_id}/history/rules`, and `DELETE /api/v1/nodes/{node_id}/history/rules/{rule_id}`
 
 ## Frontend
 

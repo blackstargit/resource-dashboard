@@ -20,6 +20,8 @@ services:
       # Off by default -- this is the one destructive action the app exposes.
       ALLOW_PROCESS_KILL: ${ALLOW_PROCESS_KILL:-false}
       # Passed through so .env actually controls them; defaults match config.py.
+      NODE_ID: ${NODE_ID:-local}
+      APP_PROFILE: ${APP_PROFILE:-standalone}
       PBKDF2_ITERATIONS: ${PBKDF2_ITERATIONS:-300000}
       SESSION_TTL_SECONDS: ${SESSION_TTL_SECONDS:-604800}
       DOCKER_CONTAINERS_DIR: /host/var/lib/docker/containers

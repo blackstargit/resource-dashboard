@@ -127,6 +127,47 @@ def test_gpu_collector_fast():
     assert elapsed_ms < 250, f"get_gpu_stats too slow: {elapsed_ms:.1f}ms"
 
 
+def test_gpu_telemetry_filter_excludes_static_igpus():
+    assert gpu.has_gpu_telemetry({"gpu_id": 0, "load_percent": 50, "memory_used_gb": 4.0})
+    assert gpu.has_gpu_telemetry({"gpu_id": 0, "load_percent": 0, "memory_used_gb": None})
+    assert not gpu.has_gpu_telemetry({"gpu_id": 1, "load_percent": None, "memory_used_gb": None})
+    assert not gpu.has_gpu_telemetry({"gpu_id": 0, "error": "nvml error", "load_percent": 50})
+
+    from app.routers import history as hist_router
+    fake = [
+        {"gpu_id": 0, "load_percent": 80, "memory_used_gb": 12.0, "temp_celsius": 70},
+        {"gpu_id": 1, "load_percent": None, "memory_used_gb": None, "temp_celsius": None},
+    ]
+    orig_router_fn = hist_router.get_gpu_stats
+    orig_sampler_fn = sampler.get_gpu_stats
+    hist_router.get_gpu_stats = lambda: fake
+    sampler.get_gpu_stats = lambda: fake
+    try:
+        assert hist_router._gpu_count() == 1
+        s = sampler._Collector().collect()
+        assert [g["gpu"] for g in s.gpus] == [0], s.gpus
+    finally:
+        hist_router.get_gpu_stats = orig_router_fn
+        sampler.get_gpu_stats = orig_sampler_fn
+
+
+def test_process_search_beyond_limit():
+    store.init_history()
+    me = os.getpid()
+    by_pid = processes.get_top_processes(limit=1, sort_by="cpu", search=str(me))
+    assert by_pid["total_shown"] == 1 and by_pid["total_matched"] >= 1
+    assert by_pid["processes"][0]["pid"] == me
+
+    by_name = processes.get_top_processes(limit=5, sort_by="cpu", search="PYTHON")
+    assert by_name["total_shown"] >= 1 and by_name["total_matched"] >= by_name["total_shown"]
+    assert all("python" in p["name"].lower() for p in by_name["processes"])
+
+    miss = processes.get_top_processes(limit=25, sort_by="cpu", search="__no_such_process_xyz__")
+    assert miss["processes"] == [] and miss["total_shown"] == 0 and miss["total_matched"] == 0
+    # Cache remains populated across all live PIDs even when search matches nothing.
+    assert me in processes._process_cache
+
+
 def test_system_identity_windows():
     info = system.get_system_stats()
     assert "error" not in info

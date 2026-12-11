@@ -7,7 +7,27 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+# ── Paths ─────────────────────────────────────────────────────────────────────
+# Two levels up from app/core/ → project root
+BASE_DIR: Path = Path(__file__).resolve().parent.parent.parent
+FRONTEND_DIST: Path = BASE_DIR / "frontend" / "dist"
+
+# Load .env from project root so Windows Services / Task Scheduler (whose CWD is
+# often C:\Windows\System32) still find it. Existing env vars take precedence.
+load_dotenv(BASE_DIR / ".env")
+
+
+def _resolve_db_path(raw: str) -> str:
+    p = Path(raw)
+    return str(p if p.is_absolute() else (BASE_DIR / p))
+
+
+def _default_disk_path() -> str:
+    if os.name == "nt":
+        drive = os.environ.get("SystemDrive", "C:").rstrip("\\/")
+        return f"{drive}\\"
+    return "/"
+
 
 # ── Server ────────────────────────────────────────────────────────────────────
 HOST: str = os.getenv("HOST", "127.0.0.1")
@@ -21,7 +41,7 @@ API_V1_PREFIX: str = "/api/v1"
 ADMIN_USERNAME: str = os.getenv("ADMIN_USERNAME", "")
 ADMIN_PASSWORD: str = os.getenv("ADMIN_PASSWORD", "")
 
-DB_PATH: str = os.getenv("DB_PATH", "data/dashboard.db")
+DB_PATH: str = _resolve_db_path(os.getenv("DB_PATH", "data/dashboard.db"))
 SESSION_TTL_SECONDS: int = int(os.getenv("SESSION_TTL_SECONDS", 7 * 24 * 3600))
 
 # Cost of turning the password into a verifier. This is also exactly what an
@@ -39,14 +59,9 @@ LOGIN_WINDOW_SECONDS: int = int(os.getenv("LOGIN_WINDOW_SECONDS", 300))
 # app can do. Off by default; opt in only if you trust the network path.
 ALLOW_PROCESS_KILL: bool = os.getenv("ALLOW_PROCESS_KILL", "false").lower() == "true"
 
-# ── Paths ─────────────────────────────────────────────────────────────────────
-# Two levels up from app/core/ → project root
-BASE_DIR: Path = Path(__file__).resolve().parent.parent.parent
-FRONTEND_DIST: Path = BASE_DIR / "frontend" / "dist"
-
 # Root filesystem to report disk usage for. In Docker this is set to the
 # path where the host's root filesystem is bind-mounted (see docker-compose.yml).
-DISK_PATH: str = os.getenv("DISK_PATH", "/")
+DISK_PATH: str = os.getenv("DISK_PATH", _default_disk_path())
 
 # ── History ───────────────────────────────────────────────────────────────────
 # How long metrics history is kept (days, >= 1). The 1-minute window is min(7, this).

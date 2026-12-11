@@ -38,12 +38,18 @@ def get_process_stats() -> dict:
 
     try:
         proc = psutil.Process()
+        if hasattr(proc, "num_fds"):
+            open_handles = proc.num_fds()
+        elif hasattr(proc, "num_handles"):
+            open_handles = proc.num_handles()
+        else:
+            open_handles = None
         return {
             "cpu_percent": round(proc.cpu_percent(interval=0.1), 2),
             "memory_mb": round(proc.memory_info().rss / (1024**2), 2),
             "memory_percent": round(proc.memory_percent(), 2),
             "num_threads": proc.num_threads(),
-            "num_fds": proc.num_fds() if hasattr(proc, "num_fds") else None,
+            "num_fds": open_handles,
         }
     except Exception as exc:
         logger.error("Error getting process stats: %s", exc)
@@ -54,8 +60,9 @@ def get_top_processes(limit: int = 25, sort_by: str = "cpu") -> Dict[str, Any]:
     """
     Return the top N processes sorted by cpu, memory, or gpu_memory.
 
-    GPU memory is cross-referenced from NVML via get_gpu_process_info().
-    Zombie processes are skipped. Dead PIDs are evicted from the cache.
+    GPU memory is cross-referenced from NVML/PDH via get_gpu_process_info().
+    Zombie processes and Windows System Idle Process (PID 0) are skipped.
+    Dead PIDs are evicted from the cache.
     """
     if not PSUTIL_AVAILABLE:
         return {
@@ -70,31 +77,39 @@ def get_top_processes(limit: int = 25, sort_by: str = "cpu") -> Dict[str, Any]:
     cpu_count = psutil.cpu_count() or 1
     processes: list = []
     seen_pids: set = set()
+    is_windows = os.name == "nt"
 
     try:
         for proc in psutil.process_iter():
             try:
                 pid = proc.pid
+                if is_windows and pid == 0:
+                    continue
                 seen_pids.add(pid)
 
-                # Reuse cached Process object for a valid cpu_percent baseline
-                if pid not in _process_cache:
+                # Reuse cached Process object for a valid cpu_percent baseline,
+                # replacing it if the OS reused the PID for a new process.
+                cached = _process_cache.get(pid)
+                if cached is None or cached != proc:
                     _process_cache[pid] = proc
-                cached = _process_cache[pid]
+                    cached = proc
 
-                if cached.status() == psutil.STATUS_ZOMBIE:
-                    continue
+                with cached.oneshot():
+                    if not is_windows and cached.status() == psutil.STATUS_ZOMBIE:
+                        continue
+                    raw_cpu = cached.cpu_percent(interval=None)
+                    mem_info = cached.memory_info()
+                    name = cached.name()
+                    mem_pct = cached.memory_percent()
 
-                raw_cpu = cached.cpu_percent(interval=None)
-                mem_info = cached.memory_info()
                 gpu_info = gpu_map.get(pid)
 
                 processes.append({
                     "pid": pid,
-                    "name": cached.name(),
+                    "name": name,
                     "cpu_percent": round(raw_cpu / cpu_count, 2),
                     "memory_mb": round(mem_info.rss / (1024**2), 2),
-                    "memory_percent": round(cached.memory_percent(), 2),
+                    "memory_percent": round(mem_pct, 2),
                     "gpu_memory_mb": gpu_info["gpu_memory_mb"] if gpu_info else None,
                     "gpu_id": gpu_info["gpu_id"] if gpu_info else None,
                 })
@@ -148,6 +163,8 @@ def kill_process(pid: int) -> None:
     """
     if not PSUTIL_AVAILABLE:
         raise RuntimeError("psutil not available")
+    if pid <= 0:
+        raise PermissionError(f"Refusing to terminate system pid {pid}.")
     if pid == os.getpid():
         raise PermissionError("Refusing to terminate the monitoring backend itself.")
 

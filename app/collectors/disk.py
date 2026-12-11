@@ -19,14 +19,15 @@ except ImportError:
     PSUTIL_AVAILABLE = False
     logger.warning("psutil not available — disk monitoring disabled.")
 
-# Real on-disk filesystems worth showing; pseudo/virtual mounts are skipped.
+# Real on-disk filesystems worth showing (compared case-insensitively); pseudo/virtual mounts are skipped.
 REAL_FS = {
     "ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs",
-    "vfat", "exfat", "ntfs", "reiserfs", "jfs", "ufs", "fuseblk",
+    "vfat", "fat", "fat32", "exfat", "ntfs", "refs",
+    "reiserfs", "jfs", "ufs", "fuseblk", "apfs", "hfs",
 }
 
-# "" when monitoring the native root, else the host-root prefix (e.g. /host).
-_BASE = "" if not DISK_PATH or DISK_PATH == "/" else DISK_PATH.rstrip("/")
+# "" when native (or Windows), else the Linux container host-root prefix (e.g. /host).
+_BASE = "" if (os.name == "nt" or not DISK_PATH or DISK_PATH == "/") else DISK_PATH.rstrip("/")
 
 
 def get_disk_stats() -> dict:
@@ -36,7 +37,10 @@ def get_disk_stats() -> dict:
 
     try:
         disk = psutil.disk_usage(DISK_PATH)
-        disk_io = psutil.disk_io_counters()
+        try:
+            disk_io = psutil.disk_io_counters()
+        except Exception:
+            disk_io = None
         return {
             "total_gb": round(disk.total / (1024**3), 2),
             "used_gb": round(disk.used / (1024**3), 2),
@@ -50,25 +54,33 @@ def get_disk_stats() -> dict:
         return {"error": str(exc)}
 
 
-def _mount_lines() -> list[str]:
-    """`device mount fstype` lines, from the host mount namespace when possible.
+def _mounts() -> list[tuple[str, str, str]]:
+    """Return (device, mount, fstype) tuples, from the host mount namespace on Linux when possible.
 
-    `/proc/1/mounts` (reachable because the container runs pid: host) lists the
-    host's real mounts without the container runtime's per-file bind-mounts
-    (e.g. the NVIDIA libraries), which otherwise masquerade as separate disks.
+    On Linux containers, `/proc/1/mounts` (reachable because the container runs pid: host)
+    lists the host's real mounts without per-file bind-mounts (e.g. NVIDIA libraries).
+    On Windows (or fallback), psutil.disk_partitions() is used directly so paths with
+    spaces are never split.
     """
-    for path in ("/proc/1/mounts", f"{_BASE}/proc/mounts" if _BASE else "/proc/mounts"):
-        try:
-            with open(path) as fh:
-                lines = fh.read().splitlines()
-            if lines:
-                return lines
-        except Exception:
-            continue
+    if os.name != "nt":
+        for path in ("/proc/1/mounts", f"{_BASE}/proc/mounts" if _BASE else "/proc/mounts"):
+            try:
+                with open(path) as fh:
+                    lines = fh.read().splitlines()
+                if lines:
+                    out: list[tuple[str, str, str]] = []
+                    for line in lines:
+                        parts = line.split()
+                        if len(parts) >= 3:
+                            out.append((parts[0], parts[1].replace("\\040", " "), parts[2]))
+                    return out
+            except Exception:
+                continue
     try:
         return [
-            f"{p.device} {p.mountpoint} {p.fstype}"
+            (p.device, p.mountpoint, p.fstype)
             for p in psutil.disk_partitions(all=False)
+            if p.fstype and "cdrom" not in (p.opts or "").lower()
         ]
     except Exception:
         return []
@@ -81,13 +93,9 @@ def get_all_disks() -> list:
 
     # One entry per device, keeping its shortest mountpoint (so "/" wins over a
     # file bind-mount like "/usr/bin/nvidia-smi" on the same device).
-    primary: dict = {}
-    for line in _mount_lines():
-        parts = line.split()
-        if len(parts) < 3:
-            continue
-        device, mount, fstype = parts[0], parts[1].replace("\\040", " "), parts[2]
-        if fstype not in REAL_FS:
+    primary: dict[str, tuple[str, str]] = {}
+    for device, mount, fstype in _mounts():
+        if fstype.lower() not in REAL_FS:
             continue
         cur = primary.get(device)
         if cur is None or len(mount) < len(cur[0]):
@@ -107,9 +115,10 @@ def get_all_disks() -> list:
             usage = psutil.disk_usage(stat_path or "/")
         except Exception:
             continue
+        dev_name = os.path.basename(device.rstrip("\\/")) or device
         disks.append({
             "mount": display,
-            "device": os.path.basename(device) or device,
+            "device": dev_name,
             "fstype": fstype,
             "total_gb": round(usage.total / (1024**3), 2),
             "used_gb": round(usage.used / (1024**3), 2),

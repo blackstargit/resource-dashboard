@@ -72,3 +72,9 @@ DOCKER_CONTAINERS_DIR: str = os.getenv("DOCKER_CONTAINERS_DIR", "/var/lib/docker
 
 # Windows process grouping mode: "app" (executable/app name, default) or "user" (user-<username>).
 WINDOWS_PROCESS_GROUPING: str = os.getenv("WINDOWS_PROCESS_GROUPING", "app").strip().lower()
+
+# Optional rotating log file path (relative paths resolve against BASE_DIR).
+# When running windowless (e.g. pythonw.exe / Windows Task Scheduler), defaults to data/dashboard.log.
+_raw_log_file: str = os.getenv("LOG_FILE", "").strip()
+LOG_FILE: str = _resolve_db_path(_raw_log_file) if _raw_log_file else ""
+DEFAULT_LOG_FILE: str = str(BASE_DIR / "data" / "dashboard.log")

@@ -21,7 +21,7 @@ from typing import Callable
 
 import psutil
 
-from app.collectors.gpu import get_gpu_process_info, get_gpu_process_util, get_gpu_stats
+from app.collectors.gpu import get_gpu_process_info, get_gpu_process_util, get_gpu_stats, has_gpu_telemetry
 from app.core.logging import get_logger
 from app.history.projects import command_project, read_cmdline, resolve_project
 from app.history.store import TOP_PROCESSES_PER_PROJECT, MinuteRows, list_rules, rollup, write_minute
@@ -145,7 +145,7 @@ class _Collector:
             rx = tx = 0.0
         self.net = net
 
-        gpu_stats = [g for g in get_gpu_stats() if "error" not in g]
+        gpu_stats = [g for g in get_gpu_stats() if has_gpu_telemetry(g)]
         gpus = [{"gpu": g["gpu_id"], "util": g.get("load_percent") or 0.0,
                  "mem_mb": (g.get("memory_used_gb") or 0.0) * 1024,
                  "temp": g.get("temp_celsius")} for g in gpu_stats]

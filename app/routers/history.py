@@ -13,7 +13,7 @@ import psutil
 from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import BaseModel, StringConstraints
 
-from app.collectors.gpu import get_gpu_stats
+from app.collectors.gpu import get_gpu_stats, has_gpu_telemetry
 from app.core.config import API_V1_PREFIX
 from app.history.store import add_rule, delete_rule, list_rules, query_history, query_processes
 
@@ -30,7 +30,7 @@ class RuleIn(BaseModel):
 
 def _gpu_count() -> int:
     # Same derivation as the sampler, so per-project GPU-hours use its denominator.
-    return len([g for g in get_gpu_stats() if "error" not in g]) or 1
+    return len([g for g in get_gpu_stats() if has_gpu_telemetry(g)]) or 1
 
 
 @router.get("")

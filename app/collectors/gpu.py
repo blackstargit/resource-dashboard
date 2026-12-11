@@ -46,6 +46,14 @@ except ImportError:
 
 # ── Public helpers ────────────────────────────────────────────────────────────
 
+def has_gpu_telemetry(gpu: dict) -> bool:
+    """True when a GPU dict has no error and reports live load or VRAM usage."""
+    return (
+        "error" not in gpu
+        and (gpu.get("load_percent") is not None or gpu.get("memory_used_gb") is not None)
+    )
+
+
 def get_gpu_stats() -> list:
     """
     Return a list of GPU stat dicts, one per device.

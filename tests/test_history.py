@@ -65,7 +65,7 @@ TABLES = ("hist_host", "hist_gpu", "hist_project", "hist_process", "hist_names")
 def reset():
     store.init_history()
     with connect() as c:
-        for t in TABLES + ("hist_rules",):
+        for t in TABLES + ("hist_rules", "nodes"):
             c.execute(f"DELETE FROM {t}")
     store._rules = None
 
@@ -224,7 +224,7 @@ def test_query_mixed_resolution():
     # one 900-s row at cpu 20 + fifteen 60-s rows at cpu 40, same 1800-s bucket -> 30
     reset()
     with connect() as c:
-        c.execute("INSERT INTO hist_host VALUES (900, ?, 20, 20, 50, 50, 1000, 1000, 500, 500)", (BASE + 900,))
+        c.execute("INSERT INTO hist_host VALUES ('local', 900, ?, 20, 20, 50, 50, 1000, 1000, 500, 500)", (BASE + 900,))
     for i in range(15):
         store.write_minute(BASE + 1800 + i * 60, minute(cpu=40))
     out = store.query_history("7d", now=BASE + DAY, cpu_count=4, gpu_count=1)
@@ -291,7 +291,7 @@ def test_rules_crud():
     reset()
     a = store.add_rule("group", "a", "x")
     c = store.add_rule("command", "python serve.py", "y")
-    assert a == {"id": a["id"], "kind": "group", "match": "a", "project": "x"}
+    assert a == {"id": a["id"], "node_id": "*", "kind": "group", "match": "a", "project": "x"}
     assert store.list_rules() == [c, a]                       # ordered by kind, match
     a2 = store.add_rule("group", "a", "z")                    # same (kind, match) -> update
     assert a2 == {**a, "project": "z"}
@@ -504,6 +504,221 @@ def test_redact_cmdline():
     assert r("app --token --verbose") == "app --token --verbose"   # next token is a flag, not a value
     assert r("app " + "a" * 400) == ("app " + "a" * 400)[:300]
     assert r("x " * 200 + "--secret " + "s" * 50) == ("x " * 200 + "--secret ***")[:300]
+
+
+def test_migrate_v0_to_v1_preserves_all_data():
+    from app.core import config, db
+
+    v0_path = os.path.join(tempfile.mkdtemp(), "v0_legacy.db")
+    conn = sqlite3.connect(v0_path)
+    try:
+        conn.executescript("""
+            CREATE TABLE hist_names (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+            CREATE TABLE hist_host (
+                res INTEGER NOT NULL, ts INTEGER NOT NULL,
+                cpu_avg REAL, cpu_max REAL, ram_avg REAL, ram_max REAL,
+                rx_avg REAL, rx_max REAL, tx_avg REAL, tx_max REAL,
+                PRIMARY KEY (res, ts)) WITHOUT ROWID;
+            CREATE TABLE hist_gpu (
+                res INTEGER NOT NULL, ts INTEGER NOT NULL, gpu INTEGER NOT NULL,
+                util_avg REAL, util_max REAL, mem_avg_mb REAL, mem_max_mb REAL, temp_max REAL,
+                PRIMARY KEY (res, ts, gpu)) WITHOUT ROWID;
+            CREATE TABLE hist_project (
+                res INTEGER NOT NULL, ts INTEGER NOT NULL, project INTEGER NOT NULL,
+                cpu_avg REAL, cpu_max REAL, ram_avg_mb REAL, ram_max_mb REAL,
+                gpu_util_avg REAL, gpu_util_max REAL, gpu_mem_avg_mb REAL, gpu_mem_max_mb REAL,
+                PRIMARY KEY (res, ts, project)) WITHOUT ROWID;
+            CREATE TABLE hist_process (
+                res INTEGER NOT NULL, ts INTEGER NOT NULL, project INTEGER NOT NULL, name INTEGER NOT NULL,
+                cpu_avg REAL, ram_avg_mb REAL, gpu_mem_avg_mb REAL,
+                PRIMARY KEY (res, ts, project, name)) WITHOUT ROWID;
+            CREATE TABLE hist_rules (
+                id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK (kind IN ('group','command')),
+                match TEXT NOT NULL, project TEXT NOT NULL, UNIQUE (kind, match));
+        """)
+        conn.execute("INSERT INTO hist_names (id, name) VALUES (1, 'proj_a'), (2, 'worker_proc')")
+        for i in range(60):
+            ts = BASE + i * 60
+            conn.execute(
+                "INSERT INTO hist_host VALUES (60, ?, 30.0, 45.0, 50.0, 60.0, 100.0, 200.0, 50.0, 80.0)",
+                (ts,),
+            )
+            conn.execute(
+                "INSERT INTO hist_gpu VALUES (60, ?, 0, 40.0, 70.0, 2048.0, 4096.0, 65.0)",
+                (ts,),
+            )
+            conn.execute(
+                "INSERT INTO hist_project VALUES (60, ?, 1, 25.0, 40.0, 512.0, 600.0, 20.0, 50.0, 1024.0, 2048.0)",
+                (ts,),
+            )
+            conn.execute(
+                "INSERT INTO hist_process VALUES (60, ?, 1, 2, 25.0, 256.0, 1024.0)",
+                (ts,),
+            )
+        conn.execute("INSERT INTO hist_rules (id, kind, match, project) VALUES (10, 'group', 'proj_a', 'renamed_a')")
+        conn.execute("INSERT INTO hist_rules (id, kind, match, project) VALUES (20, 'command', 'python app.py', 'webapp')")
+        conn.commit()
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+    saved_db, saved_cfg = db.DB_PATH, config.DB_PATH
+    db.DB_PATH = config.DB_PATH = v0_path
+    store._rules = None
+    try:
+        store.init_history()
+
+        with connect() as c:
+            assert c.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION
+            for tbl in ("hist_host", "hist_gpu", "hist_project", "hist_process"):
+                got_nodes = c.execute(f"SELECT DISTINCT node_id, COUNT(*) FROM {tbl}").fetchall()
+                assert got_nodes == [("local", 60)], (tbl, got_nodes)
+            rule_rows = c.execute("SELECT id, node_id, kind, match, project FROM hist_rules ORDER BY id").fetchall()
+            assert rule_rows == [
+                (10, "*", "group", "proj_a", "renamed_a"),
+                (20, "*", "command", "python app.py", "webapp"),
+            ], rule_rows
+
+        assert store.list_nodes() == []
+        out = store.query_history("24h", now=BASE + 3600, cpu_count=4, gpu_count=1)
+        assert out["node_id"] == "local"
+        assert len(out["host"]) == 12
+        assert abs(out["host"][0]["cpu_avg"] - 30.0) < 1e-9 and out["host"][0]["cpu_max"] == 45.0
+        assert len(out["gpus"]) == 12 and abs(out["gpus"][0]["util_avg"] - 40.0) < 1e-9
+        assert {p["project"] for p in out["projects"]} == {"renamed_a"}
+        (tot,) = out["totals"]
+        assert tot["project"] == "renamed_a"
+        assert abs(tot["cpu_core_hours"] - 1.0) < 1e-9
+        assert abs(tot["gpu_hours"] - 0.2) < 1e-9
+        assert abs(tot["ram_avg_mb"] - 512.0) < 1e-9
+        assert tot["gpu_mem_peak_mb"] == 2048.0
+
+        procs = store.query_processes("24h", "renamed_a", now=BASE + 3600, cpu_count=4)
+        assert len(procs) == 1 and procs[0]["name"] == "worker_proc"
+        assert abs(procs[0]["cpu_core_hours"] - 1.0) < 1e-9
+        assert abs(procs[0]["ram_avg_mb"] - 256.0) < 1e-9
+        assert procs[0]["gpu_mem_peak_mb"] == 1024.0
+
+        # Idempotent second call
+        store.init_history()
+        with connect() as c:
+            assert c.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION
+            assert c.execute("SELECT COUNT(*) FROM hist_host").fetchone()[0] == 60
+        assert store.query_history("24h", now=BASE + 3600, cpu_count=4, gpu_count=1) == out
+    finally:
+        db.DB_PATH, config.DB_PATH = saved_db, saved_cfg
+        store._rules = None
+
+
+def test_multinode_isolation_and_rollup():
+    reset()
+    # local: 15 measured minutes at cpu 20, project "a" present all 15 minutes at 20
+    # worker-1: 10 measured minutes at cpu 80, project "a" present in 5 of those 10 minutes at 60
+    for i in range(15):
+        store.write_minute(
+            BASE + i * 60,
+            minute(cpu=20, projects={"a": 20}, procs={"a": {"p_local": 20}}),
+            node_id="local",
+        )
+    for i in range(10):
+        store.write_minute(
+            BASE + i * 60,
+            minute(cpu=80, projects={"a": 60} if i < 5 else {}, procs={"a": {"p_worker": 60}} if i < 5 else {}),
+            node_id="worker-1",
+        )
+    # Rewriting one minute on worker-1 must not touch local's minute at the same ts
+    store.write_minute(
+        BASE,
+        minute(cpu=80, projects={"a": 60}, procs={"a": {"p_worker": 60}}),
+        node_id="worker-1",
+    )
+
+    out_local = store.query_history("24h", now=BASE + 3600, cpu_count=4, gpu_count=1, node_id="local")
+    out_worker = store.query_history("24h", now=BASE + 3600, cpu_count=4, gpu_count=1, node_id="worker-1")
+    assert out_local["node_id"] == "local" and out_worker["node_id"] == "worker-1"
+    assert all(abs(h["cpu_avg"] - 20.0) < 1e-9 for h in out_local["host"])
+    assert all(abs(h["cpu_avg"] - 80.0) < 1e-9 for h in out_worker["host"])
+    assert [p["name"] for p in store.query_processes("24h", "a", now=BASE + 3600, cpu_count=4, node_id="local")] == ["p_local"]
+    assert [p["name"] for p in store.query_processes("24h", "a", now=BASE + 3600, cpu_count=4, node_id="worker-1")] == ["p_worker"]
+
+    # Node-specific rule overrides global '*' rule only for that node
+    g_rule = store.add_rule("group", "a", "global_x")
+    w_rule = store.add_rule("group", "a", "worker_x", node_id="worker-1")
+    assert store.list_rules("*") == [g_rule]
+    assert store.list_rules("local") == [g_rule]
+    assert store.list_rules() == [g_rule]
+    assert store.list_rules("worker-1") == [w_rule]
+
+    out_local_r = store.query_history("24h", now=BASE + 3600, cpu_count=4, gpu_count=1, node_id="local")
+    out_worker_r = store.query_history("24h", now=BASE + 3600, cpu_count=4, gpu_count=1, node_id="worker-1")
+    assert {p["project"] for p in out_local_r["projects"]} == {"global_x"}
+    assert {p["project"] for p in out_worker_r["projects"]} == {"worker_x"}
+    assert [p["name"] for p in store.query_processes("24h", "global_x", now=BASE + 3600, cpu_count=4, node_id="local")] == ["p_local"]
+    assert [p["name"] for p in store.query_processes("24h", "worker_x", now=BASE + 3600, cpu_count=4, node_id="worker-1")] == ["p_worker"]
+    assert store.query_processes("24h", "global_x", now=BASE + 3600, cpu_count=4, node_id="worker-1") == []
+
+    # Rollup must keep both nodes strictly isolated and divide each by its own measured minutes
+    store.rollup(now=BASE + 8 * DAY)
+    host_by_node = {r["node_id"]: r for r in rows("hist_host")}
+    assert set(host_by_node.keys()) == {"local", "worker-1"}
+    assert host_by_node["local"]["res"] == 900 and abs(host_by_node["local"]["cpu_avg"] - 20.0) < 1e-6
+    assert host_by_node["worker-1"]["res"] == 900 and abs(host_by_node["worker-1"]["cpu_avg"] - 80.0) < 1e-6
+
+    proj_by_node = {r["node_id"]: r for r in rows("hist_project")}
+    assert set(proj_by_node.keys()) == {"local", "worker-1"}
+    assert abs(proj_by_node["local"]["cpu_avg"] - 20.0) < 1e-6
+    # worker-1 had 10 measured minutes and project "a" at 60 in 5 of them -> 60 * 5 / 10 = 30.0
+    assert abs(proj_by_node["worker-1"]["cpu_avg"] - 30.0) < 1e-6
+
+    with connect() as c:
+        proc_rows = c.execute(
+            "SELECT p.node_id, n.name, p.cpu_avg FROM hist_process p "
+            "JOIN hist_names n ON n.id = p.name WHERE p.res = 900 ORDER BY p.node_id"
+        ).fetchall()
+    assert len(proc_rows) == 2
+    assert proc_rows[0][0] == "local" and proc_rows[0][1] == "p_local" and abs(proc_rows[0][2] - 20.0) < 1e-6
+    assert proc_rows[1][0] == "worker-1" and proc_rows[1][1] == "p_worker" and abs(proc_rows[1][2] - 30.0) < 1e-6
+
+
+def test_nodes_crud():
+    reset()
+    assert store.list_nodes() == []
+    assert store.get_node("local") is None
+    store.touch_node("missing", last_seen=123.0)   # no-op for unregistered node
+    assert store.get_node("missing") is None
+
+    wb = store.upsert_node(
+        "worker-b", name="Worker B", kind="host", os_name="linux",
+        profile="agent", cpu_count=16, gpu_count=2,
+        capabilities={"gpu": True, "docker": True}, last_seen=100.0,
+    )
+    loc = store.upsert_node(
+        "local", name="Local Hub", kind="host", os_name="windows",
+        profile="hub", cpu_count=8, gpu_count=1,
+        capabilities={"gpu": True, "tray": False}, last_seen=200.0,
+    )
+    wa = store.upsert_node(
+        "worker-a", name="Worker A", kind="host", os_name="linux",
+        profile="agent", cpu_count=4, gpu_count=0,
+        capabilities={"gpu": False}, last_seen=150.0,
+    )
+    assert wb["capabilities"] == {"gpu": True, "docker": True}
+    assert store.get_node("worker-a") == wa
+    # local node first, then remaining nodes ordered by id
+    assert [n["id"] for n in store.list_nodes()] == ["local", "worker-a", "worker-b"]
+
+    wa2 = store.upsert_node(
+        "worker-a", name="Worker A2", kind="host", os_name="linux",
+        profile="agent", cpu_count=8, gpu_count=1,
+        capabilities={"gpu": True}, last_seen=300.0,
+    )
+    assert wa2["name"] == "Worker A2" and wa2["gpu_count"] == 1 and wa2["capabilities"] == {"gpu": True}
+    assert len(store.list_nodes()) == 3
+
+    store.touch_node("worker-a", last_seen=999.5)
+    touched = store.get_node("worker-a")
+    assert touched is not None and touched["last_seen"] == 999.5 and touched["name"] == "Worker A2"
+    assert store.get_node("local") == loc
 
 
 if __name__ == "__main__":

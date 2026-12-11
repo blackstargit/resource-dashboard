@@ -22,9 +22,10 @@ from typing import Callable
 import psutil
 
 from app.collectors.gpu import get_gpu_process_info, get_gpu_process_util, get_gpu_stats, has_gpu_telemetry
+from app.core import config
 from app.core.logging import get_logger
 from app.history.projects import command_project, read_cmdline, resolve_project
-from app.history.store import TOP_PROCESSES_PER_PROJECT, MinuteRows, list_rules, rollup, write_minute
+from app.history.store import TOP_PROCESSES_PER_PROJECT, MinuteRows, list_rules, rollup, touch_node, write_minute
 
 logger = get_logger("history.sampler")
 
@@ -110,7 +111,7 @@ class _Collector:
 
     def reload_rules(self) -> None:
         """Re-read command rules; on change, re-attribute cached pids (handles and baselines kept)."""
-        rules = [r for r in list_rules() if r["kind"] == "command"]
+        rules = [r for r in list_rules(node_id=config.NODE_ID) if r["kind"] == "command"]
         if rules != self.command_rules:
             self.command_rules = rules
             self.procs = {pid: (proc, cmd, group, command_project(cmd, rules) or group)
@@ -204,6 +205,10 @@ def _run(stop: threading.Event) -> None:
                 if minute is not None and m != minute and buffer:
                     write_minute(minute * 60, aggregate(buffer))
                     buffer = []
+                    try:
+                        touch_node(config.NODE_ID)
+                    except Exception:
+                        logger.debug("touch_node skipped", exc_info=True)
                 minute = m
                 buffer.append(s)
             if time.time() - last_rollup >= ROLLUP_SECONDS:

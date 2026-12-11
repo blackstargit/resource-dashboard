@@ -29,21 +29,22 @@ Project-specific rules:
 ```
 resource-dashboard/
 ├── app/
-│   ├── app.py                 # create_app(): auth middleware, routers, SPA mount
-│   ├── collectors/            # cpu, ram, disk, gpu, network, processes, system
+│   ├── app.py                 # create_app(): auth middleware, routers, SPA mount, shutdown event
+│   ├── win_tray.py            # Zero-dependency Win32 system tray launcher (used by tray.py)
+│   ├── collectors/            # cpu, ram, disk, gpu (+ _win_gpu DXGI/PDH), network, processes, system
 │   ├── core/                  # config.py (env), auth.py (signing scheme), db.py (SQLite connect), logging.py
 │   ├── history/               # projects.py (pid → group, rules), store.py (hist_* tables, hist_rules), sampler.py (thread)
 │   └── routers/               # auth.py, resources.py, stream.py (SSE), history.py
-├── tests/                     # test_auth.py, test_history.py — plain scripts, no pytest
+├── tests/                     # test_auth.py, test_history.py, test_windows.py — plain scripts, no pytest
 ├── frontend/                  # React/Vite dashboard (submodule, own repo)
 ├── docs/                      # overview.md, screenshot.png
-├── RUN.md                     # how to run: Docker deployment + local dev
-├── deploy/cloudflared.yml     # reference tunnel ingress (secondary host)
+├── RUN.md                     # how to run: Docker (Linux), native Windows (headless + GUI), local dev
+├── deploy/                    # cloudflared.yml, windows/install-{headless,gui}.ps1
 ├── archive/                   # superseded: resource-dash.service (systemd)
 ├── Dockerfile                 # 2 stages: pnpm build → python:3.12-slim + uv
 ├── docker-compose.yml         # pid/cgroup: host, network_mode: host, / → /host:ro
 ├── docker-compose.gpu.yml     # NVIDIA overlay
-├── main.py / seed.py          # entry point / reseed admin from .env
+├── main.py / tray.py / seed.py # server entry point / Windows GUI tray / reseed admin from .env
 ├── CLAUDE.md                  # this file: project rules, architecture, deployment, index
 ├── RULES.md                   # general, project-independent rules (imported)
 ├── .claude/settings.json      # auto-memory off, model/effort, plugins, permissions
@@ -65,6 +66,7 @@ uv run python main.py            # serves API + built frontend on one port
 uv run python seed.py            # (re)seed the single admin user; rotating the password revokes all sessions
 uv run python -m tests.test_auth    # login/replay/retargeting/revocation (plain scripts: must be -m, run from repo root)
 uv run python -m tests.test_history # DB helper, project attribution, store rollup/queries, sampler
+uv run python -m tests.test_windows # Windows collectors, grouping, SSE shutdown, tray lifecycle
 ```
 
 Frontend (`frontend/`):
@@ -85,7 +87,7 @@ docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build # w
 docker compose logs -f
 ```
 
-Full guide: [RUN.md](RUN.md). Deployment is Docker only; running natively is for local development and needs `pnpm build` in `frontend/` first.
+Full guide: [RUN.md](RUN.md). Linux deployment is Docker; Windows deployment is native (`main.py` headless at startup or `tray.py` GUI system tray at logon) and needs `pnpm build` in `frontend/` first.
 
 ---
 
@@ -100,11 +102,11 @@ Full guide: [RUN.md](RUN.md). Deployment is Docker only; running natively is for
 3. Server returns a public `session_id`; both sides derive the session key as `HMAC(verifier, session_id)`, never transmitted.
 4. Every request signs `method + path + timestamp + nonce`. Signatures are single-use (nonce cache), time-boxed (`SIGNATURE_WINDOW_SECONDS`), and bound to one method+path, so they can't be replayed or retargeted.
 
-`EventSource` can't set headers, so the same four values are accepted as query params (`s`, `t`, `n`, `g`) — safe only *because* they're single-use signatures. Designed to hold against a passive eavesdropper over plain HTTP (not an active MITM); see the `app/core/auth.py` docstring and README "Serving over plain HTTP". Single-user by design: exactly one `users` row (`id = 1` enforced by a `CHECK`), seeded from `.env` on every startup. The frontend mirror of the client side is `frontend/src/lib/authCrypto.ts`.
+`EventSource` can't set headers, so the same four values are accepted as query params (`s`, `t`, `n`, `g`) — safe only _because_ they're single-use signatures. Designed to hold against a passive eavesdropper over plain HTTP (not an active MITM); see the `app/core/auth.py` docstring and README "Serving over plain HTTP". Single-user by design: exactly one `users` row (`id = 1` enforced by a `CHECK`), seeded from `.env` on every startup. The frontend mirror of the client side is `frontend/src/lib/authCrypto.ts`.
 
-**Collectors** (`app/collectors/`) are each capability-checked independently. `GET /api/v1/resources/health` reports which work on the host and the frontend degrades panels rather than erroring (e.g. no NVIDIA GPU). GPU uses `pynvml`; Windows also lists non-NVIDIA GPUs via WMI (name/VRAM only). Network reports raw bytes/sec RX/TX.
+**Collectors** (`app/collectors/`) are each capability-checked independently. `GET /api/v1/resources/health` reports which work on the host and the frontend degrades panels rather than erroring (e.g. no NVIDIA GPU). GPU uses `pynvml`; on Windows `_win_gpu.py` discovers non-NVIDIA GPUs via DXGI (`winreg` fallback) and reads optional PDH counters for real-time utilization and WDDM per-process VRAM. RAM falls back to Win32 `GlobalMemoryStatusEx` if Windows PDH swap counters fail. Network reports raw bytes/sec RX/TX. On Windows, PID 0 (`System Idle Process`) is excluded in both live processes and history, and `projects.py` resolves dedicated Windows services by name, kernel processes as `system`, and other processes by normalized app name (`WINDOWS_PROCESS_GROUPING=app`, default) or `user-<username>` (`user`).
 
-**History.** A sampler thread (`app/history/sampler.py`) takes a sample every 10 s and writes 1-min rows, each metric as avg + peak, into the existing SQLite `DB_PATH` (tables `hist_*`, via `app/core/db.py`); hourly, rows older than 7 d (or the retention, if shorter) roll up to 15-min, and everything older than `HISTORY_RETENTION_DAYS` (default 90) is dropped; the `all` range spans that retention. Sampler downtime shows as a gap, not zeros. Network is host totals only (per-process needs eBPF — out of scope). Each process gets a *group* from `/proc/<pid>/cgroup` (`app/history/projects.py`): Docker → compose project label (else container name); systemd service → unit name without `.service`; user sessions → `user-<uid>`; anything else → `system`; unreadable → `other`. `DOCKER_CONTAINERS_DIR` locates container metadata (passed through `docker-compose.yml`). Project rules — kinds, precedence and the single-hop wrinkle are user-facing, in README "Usage history". Internals: `hist_rules` (CRUD in `store.py`, cached in-process under a lock, dropped on add/delete). Group rules are a query-time join (`COALESCE(rule.project, stored name)`), so stored rows are never rewritten; for a merged project, averages and totals add exactly, but peaks (e.g. peak VRAM) are the largest member's peak, not the combined peak. Command rules are applied by the sampler at sample time; it re-reads rules each minute and re-attributes its cached pids when command rules change. `projects.describe` resolves the precedence and also adds `group`/`project`/`cmdline` to the live process list's returned rows; the cmdline sent there is `redact_cmdline`'d, while rules match the raw one. A per-user-sessions feature was proposed with the rules work and declined by the user — don't re-propose. A project or process row is stored only if CPU avg ≥ 0.1 %, RAM avg ≥ 50 MB or GPU memory > 0, with at most 3 processes per project ranked by CPU (fixed constants, not config). The sampler keeps its own psutil baselines and never calls the collectors that hold the live stream's delta state (`get_cpu_stats`, `get_network_stats`, `get_top_processes`). Per-project GPU util comes from `nvmlDeviceGetProcessUtilization` with a wall-clock `since_us`, unverified under real GPU load: if it reads 0 while GPUs are busy, suspect that (GPU memory attribution is separate and unaffected). Served by `GET /api/v1/history`, `/history/processes` and `/history/rules` (GET/POST/DELETE).
+**History.** A sampler thread (`app/history/sampler.py`) takes a sample every 10 s and writes 1-min rows, each metric as avg + peak, into the existing SQLite `DB_PATH` (tables `hist_*`, via `app/core/db.py`); hourly, rows older than 7 d (or the retention, if shorter) roll up to 15-min, and everything older than `HISTORY_RETENTION_DAYS` (default 90) is dropped; the `all` range spans that retention. Sampler downtime shows as a gap, not zeros. Network is host totals only (per-process needs eBPF — out of scope). Each process gets a _group_ from `/proc/<pid>/cgroup` (`app/history/projects.py`): Docker → compose project label (else container name); systemd service → unit name without `.service`; user sessions → `user-<uid>`; anything else → `system`; unreadable → `other`. `DOCKER_CONTAINERS_DIR` locates container metadata (passed through `docker-compose.yml`). Project rules — kinds, precedence and the single-hop wrinkle are user-facing, in README "Usage history". Internals: `hist_rules` (CRUD in `store.py`, cached in-process under a lock, dropped on add/delete). Group rules are a query-time join (`COALESCE(rule.project, stored name)`), so stored rows are never rewritten; for a merged project, averages and totals add exactly, but peaks (e.g. peak VRAM) are the largest member's peak, not the combined peak. Command rules are applied by the sampler at sample time; it re-reads rules each minute and re-attributes its cached pids when command rules change. `projects.describe` resolves the precedence and also adds `group`/`project`/`cmdline` to the live process list's returned rows; the cmdline sent there is `redact_cmdline`'d, while rules match the raw one. A per-user-sessions feature was proposed with the rules work and declined by the user — don't re-propose. A project or process row is stored only if CPU avg ≥ 0.1 %, RAM avg ≥ 50 MB or GPU memory > 0, with at most 3 processes per project ranked by CPU (fixed constants, not config). The sampler keeps its own psutil baselines and never calls the collectors that hold the live stream's delta state (`get_cpu_stats`, `get_network_stats`, `get_top_processes`). Per-project GPU util comes from `nvmlDeviceGetProcessUtilization` with a wall-clock `since_us`, unverified under real GPU load: if it reads 0 while GPUs are busy, suspect that (GPU memory attribution is separate and unaffected). Served by `GET /api/v1/history`, `/history/processes` and `/history/rules` (GET/POST/DELETE).
 
 **The container monitors the host, not itself.** `docker-compose.yml` runs `pid: host`, `cgroup: host` (so the dashboard's own processes resolve to their compose project, not `system`) and `network_mode: host`, and bind-mounts host `/` read-only at `/host` (`DISK_PATH=/host`). That's why `ALLOW_PROCESS_KILL` (the one destructive endpoint, `DELETE /api/v1/resources/processes/{pid}`) defaults to `false` — enabling it lets the browser SIGTERM real host processes.
 
@@ -116,10 +118,10 @@ Full guide: [RUN.md](RUN.md). Deployment is Docker only; running natively is for
 
 Multiple deployments, each a Docker Compose container named `resource-dashboard-resource-dashboard-1`; the port comes from that host's `.env` `PORT`.
 
-| Host | Role | Port | Compose files | Exposure |
-|---|---|---|---|---|
+| Host                                       | Role                | Port | Compose files                   | Exposure                         |
+| ------------------------------------------ | ------------------- | ---- | ------------------------------- | -------------------------------- |
 | `sadiq-ai` (`/var/www/resource-dashboard`) | **main production** | 8200 | base + `docker-compose.gpu.yml` | direct (host network), no tunnel |
-| the `server.boltertech.com` server | secondary | 8212 | — | Cloudflare Tunnel + Access |
+| the `server.boltertech.com` server         | secondary           | 8212 | —                               | Cloudflare Tunnel + Access       |
 
 **`server.boltertech.com`** — tunnel `whatsapp` (id `2c221404-3c22-49bb-a262-8c8a66457efe`), run by that host's systemd `cloudflared` service, which is shared with unrelated services (e.g. `whatsapp.boltertech.com`). `deploy/cloudflared.yml` is a reference copy of its ingress. On that host the source of truth is `~/.cloudflared/config.yml`; the service reads a root-owned copy, so after editing (the user runs these):
 
@@ -134,12 +136,12 @@ It is also gated by **Cloudflare Access** (Zero Trust → Access → Application
 
 ## Where the detail lives
 
-| File | Covers | Loaded |
-|---|---|---|
-| [RULES.md](RULES.md) | General rules for any project: dictated prompts, explain before acting, hard limits (sudo/build/commit/secrets), pre-code checks, incremental compilation, where lessons go | **always** — imported in Agent Rules |
-| [TODO.md](TODO.md) | All open work: features, cleanup, pending decisions | on demand |
-| [README.md](README.md) | User-facing: features, Docker quick start, env vars, auth explainer, API endpoints | on demand |
-| [RUN.md](RUN.md) | Docker deployment (first deploy, update, `.env` changes, volume, process kill) and local dev (frontend build first, dev server, checks) | on demand |
-| [docs/overview.md](docs/overview.md) | Non-technical one-page pitch | on demand |
+| File                                 | Covers                                                                                                                                                                      | Loaded                               |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| [RULES.md](RULES.md)                 | General rules for any project: dictated prompts, explain before acting, hard limits (sudo/build/commit/secrets), pre-code checks, incremental compilation, where lessons go | **always** — imported in Agent Rules |
+| [TODO.md](TODO.md)                   | All open work: features, cleanup, pending decisions                                                                                                                         | on demand                            |
+| [README.md](README.md)               | User-facing: features, Docker quick start, env vars, auth explainer, API endpoints                                                                                          | on demand                            |
+| [RUN.md](RUN.md)                     | Docker deployment (first deploy, update, `.env` changes, volume, process kill) and local dev (frontend build first, dev server, checks)                                     | on demand                            |
+| [docs/overview.md](docs/overview.md) | Non-technical one-page pitch                                                                                                                                                | on demand                            |
 
 Keep each fact in exactly one of these files and link to it elsewhere.

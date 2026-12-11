@@ -38,11 +38,6 @@ inside the card (pre-existing, not from the history work).
 `COPY --from=ghcr.io/astral-sh/uv:latest` makes builds non-reproducible; pin a
 version tag.
 
-### `GET /` without a frontend build `[optional]`
-
-`serve_root` in `app/app.py` returns a 500 (missing file) instead of a clear
-message when `frontend/dist` hasn't been built.
-
 ### Old DB still in git history `[optional]`
 
 `data/dashboard.db` was committed in `d42154d` and pushed, then untracked. It

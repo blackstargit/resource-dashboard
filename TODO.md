@@ -14,6 +14,12 @@ Pick a specific process and track it from start to end (CPU/RAM/GPU over its
 whole lifetime, exit time/code), not just the live top-N snapshot that
 `app/collectors/processes.py` gives today.
 
+### Non-NVIDIA GPU live telemetry `[later]`
+
+Expand GPU monitoring beyond `pynvml` (NVIDIA):
+- **Linux:** add AMD (`sysfs` / `amdgpu` / ROCm) and Intel (`drm` / `i915` / `xe`) live load, VRAM, temperature, power, and clock metrics.
+- **Windows:** add richer non-NVIDIA (AMD/Intel) live telemetry (temperature, power, clocks, and a fallback when Windows PDH GPU counters are disabled or unavailable so adapters don't degrade to static VRAM-only `N/A`).
+
 ---
 
 ## Cleanup

@@ -12,9 +12,10 @@ import sqlite3
 import time
 from typing import Any, Dict
 
+from app.core import config
 from app.core.logging import get_logger
 from app.collectors.gpu import NVML_AVAILABLE, get_gpu_process_info
-from app.history.projects import describe, read_cmdline, redact_cmdline
+from app.history.projects import apply_rules, read_cmdline, redact_cmdline, resolve_project
 from app.history.store import list_rules
 
 logger = get_logger("collectors.processes")
@@ -27,8 +28,13 @@ except ImportError:
     PSUTIL_AVAILABLE = False
     logger.warning("psutil not available — process monitoring disabled.")
 
-# Retained between requests to give cpu_percent() a valid baseline
+DEFAULT_PROCESS_LIMIT = 25
+MAX_PROCESS_LIMIT = 100
+
+# Retained between requests to give cpu_percent() a valid baseline.
 _process_cache: Dict[int, Any] = {}
+# Immutable per-PID metadata: pid -> (grouping_mode, raw_cmdline, redacted_cmdline, group).
+_meta_cache: Dict[int, tuple[str, str, str, str]] = {}
 
 
 def get_process_stats() -> dict:
@@ -56,7 +62,11 @@ def get_process_stats() -> dict:
         return {"error": str(exc)}
 
 
-def get_top_processes(limit: int = 25, sort_by: str = "cpu", search: str = "") -> Dict[str, Any]:
+def get_top_processes(
+    limit: int = DEFAULT_PROCESS_LIMIT,
+    sort_by: str = "cpu",
+    search: str = "",
+) -> Dict[str, Any]:
     """
     Return the top N processes sorted by cpu, memory, or gpu_memory.
 
@@ -93,6 +103,7 @@ def get_top_processes(limit: int = 25, sort_by: str = "cpu", search: str = "") -
                 cached = _process_cache.get(pid)
                 if cached is None or cached != proc:
                     _process_cache[pid] = proc
+                    _meta_cache.pop(pid, None)
                     cached = proc
 
                 with cached.oneshot():
@@ -119,9 +130,10 @@ def get_top_processes(limit: int = 25, sort_by: str = "cpu", search: str = "") -
     except Exception as exc:
         logger.error("Error iterating processes: %s", exc)
 
-    # Evict dead PIDs from cache
+    # Evict dead PIDs from caches
     for pid in set(_process_cache) - seen_pids:
         _process_cache.pop(pid, None)
+        _meta_cache.pop(pid, None)
 
     query = search.strip().lower()
     if query:
@@ -139,20 +151,33 @@ def get_top_processes(limit: int = 25, sort_by: str = "cpu", search: str = "") -
 
     processes.sort(key=sort_key, reverse=True)
 
-    # Project info only for the returned rows: cgroup + cmdline reads are per-pid I/O.
+    # Project info only for the returned rows; immutable per-PID cmdline/group are cached
+    # across polls while project rules are applied live on every call.
     top = processes[:limit]
     try:
         rules = list_rules()
     except sqlite3.Error:
         logger.exception("reading project rules failed; live list shows groups only")
         rules = []
+    grouping_mode = getattr(config, "WINDOWS_PROCESS_GROUPING", "app") if is_windows else ""
     for p in top:
-        try:
-            cmd = read_cmdline(_process_cache[p["pid"]])
-        except (KeyError, psutil.Error):
-            cmd = p["name"]
+        pid = p["pid"]
+        meta = _meta_cache.get(pid)
+        if meta is None or meta[0] != grouping_mode:
+            try:
+                cmd = read_cmdline(_process_cache[pid])
+                cacheable = True
+            except (KeyError, psutil.Error):
+                cmd = p["name"]
+                cacheable = False
+            group = resolve_project(pid)
+            redacted = redact_cmdline(cmd)
+            if cacheable:
+                _meta_cache[pid] = (grouping_mode, cmd, redacted, group)
+        else:
+            _, cmd, redacted, group = meta
         # Rules match the raw cmdline; only the redacted form leaves the backend (plain HTTP).
-        p.update(describe(p["pid"], cmd, rules), cmdline=redact_cmdline(cmd))
+        p.update(apply_rules(group, cmd, rules), cmdline=redacted)
 
     return {
         "processes": top,

@@ -19,7 +19,13 @@ from app.collectors.disk import get_disk_stats, get_all_disks
 from app.collectors.gpu import get_gpu_stats, NVML_AVAILABLE
 from app.collectors._win_gpu import get_win_adapters
 from app.collectors.network import get_network_stats
-from app.collectors.processes import get_process_stats, get_top_processes, kill_process
+from app.collectors.processes import (
+    DEFAULT_PROCESS_LIMIT,
+    MAX_PROCESS_LIMIT,
+    get_process_stats,
+    get_top_processes,
+    kill_process,
+)
 from app.collectors.system import get_system_stats
 
 router = APIRouter(prefix=f"{API_V1_PREFIX}/resources")
@@ -64,7 +70,7 @@ async def resource_health_check():
 
 @router.get("/processes")
 def get_process_list(
-    limit: int = 25,
+    limit: int = DEFAULT_PROCESS_LIMIT,
     sort_by: str = "cpu",
     search: str = Query(default="", max_length=100),
 ):
@@ -75,7 +81,7 @@ def get_process_list(
     """
     if sort_by not in ("cpu", "memory", "gpu_memory"):
         sort_by = "cpu"
-    limit = max(1, min(100, limit))
+    limit = max(1, min(MAX_PROCESS_LIMIT, limit))
     return JSONResponse(content=get_top_processes(limit=limit, sort_by=sort_by, search=search))
 
 

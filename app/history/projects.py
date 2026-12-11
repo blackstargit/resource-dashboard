@@ -182,8 +182,12 @@ def command_project(cmdline: str, rules: list[dict]) -> str | None:
     return max(hits, key=lambda r: len(r["match"]))["project"] if hits else None
 
 
-def describe(pid: int, cmdline: str, rules: list[dict]) -> dict:
-    """Group and effective project: command rule, then group rule, then the group itself."""
-    group = resolve_project(pid)
+def apply_rules(group: str, cmdline: str, rules: list[dict]) -> dict:
+    """Resolve group and effective project from already-known group and raw cmdline."""
     by_group = next((r["project"] for r in rules if r["kind"] == "group" and r["match"] == group), None)
     return {"group": group, "project": command_project(cmdline, rules) or by_group or group}
+
+
+def describe(pid: int, cmdline: str, rules: list[dict]) -> dict:
+    """Group and effective project: command rule, then group rule, then the group itself."""
+    return apply_rules(resolve_project(pid), cmdline, rules)

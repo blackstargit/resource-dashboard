@@ -168,6 +168,30 @@ def test_process_search_beyond_limit():
     assert me in processes._process_cache
 
 
+def test_process_expanded_limit_and_meta_cache():
+    store.init_history()
+    me = os.getpid()
+    # Inject a bogus dead PID to ensure cache eviction cleans both caches.
+    processes._process_cache[99999999] = None
+    processes._meta_cache[99999999] = ("", "stale", "stale", "stale")
+
+    res = processes.get_top_processes(limit=75, sort_by="cpu")
+    assert res["total_shown"] <= 75 and res["total_matched"] >= res["total_shown"]
+    assert 99999999 not in processes._process_cache
+    assert 99999999 not in processes._meta_cache
+
+    # Populate metadata cache for our own PID, then verify a newly added group rule applies live.
+    first = processes.get_top_processes(limit=1, sort_by="cpu", search=str(me))
+    assert me in processes._meta_cache
+    orig_group = first["processes"][0]["group"]
+    rule = store.add_rule("group", orig_group, "renamed-live-project")
+    try:
+        second = processes.get_top_processes(limit=1, sort_by="cpu", search=str(me))
+        assert second["processes"][0]["project"] == "renamed-live-project"
+    finally:
+        store.delete_rule(rule["id"])
+
+
 def test_access_log_filter_hides_process_polling():
     import logging as py_logging
     from app.core import logging as app_logging

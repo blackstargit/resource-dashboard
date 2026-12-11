@@ -69,3 +69,6 @@ HISTORY_RETENTION_DAYS: int = max(1, int(os.getenv("HISTORY_RETENTION_DAYS", "90
 
 # Where Docker keeps per-container metadata (in Docker: under the /host mount).
 DOCKER_CONTAINERS_DIR: str = os.getenv("DOCKER_CONTAINERS_DIR", "/var/lib/docker/containers")
+
+# Windows process grouping mode: "app" (executable/app name, default) or "user" (user-<username>).
+WINDOWS_PROCESS_GROUPING: str = os.getenv("WINDOWS_PROCESS_GROUPING", "app").strip().lower()

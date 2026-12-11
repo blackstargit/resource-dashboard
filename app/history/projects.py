@@ -1,14 +1,20 @@
 """
 app/history/projects.py
 =======================
-Map a host PID to a project name via its cgroup, so usage can be grouped.
-Docker containers resolve to their compose project (or container name);
-systemd services to the unit name; everything else to user-<uid> / system.
-That cgroup name is the process's "group"; rules (store.hist_rules) can map
-it, or a command line, to another project name.
+Map a host PID to a project name so usage can be grouped.
+On Linux: cgroup resolves Docker containers to their compose project (or
+container name), systemd services to the unit name, and everything else to
+user-<uid> / system.
+On Windows: resolves dedicated Windows services to their service name, kernel
+processes to system, and everything else by executable/app name (default) or
+user-<username> when WINDOWS_PROCESS_GROUPING=user.
+Rules (store.hist_rules) can map any group or command line to a project name.
 """
 import json
+import os
 import re
+import threading
+import time
 
 import psutil
 
@@ -21,8 +27,15 @@ _SECRET = re.compile(r"pass|token|key|secret|auth|cred", re.I)
 _URL_CRED = re.compile(r"(://[^\s/:@]+):[^\s/@]+@")
 MASK = "***"
 
+_WIN_SYSTEM_PROCS = {"system", "registry", "memory compression", "secure system", "system interrupts"}
+_WIN_SYSTEM_USERS = {"system", "local service", "network service"}
+_WIN_SVC_TTL = 30.0
+
 # ponytail: unbounded id cache, fine for a handful of containers
 _docker_names: dict[str, str] = {}
+_win_svc_lock = threading.Lock()
+_win_svc_map: dict[int, str] = {}
+_win_svc_ts: float = 0.0
 
 
 def parse_cgroup(text: str) -> tuple[str, str]:
@@ -60,12 +73,77 @@ def _docker_name(cid: str) -> str:
     return _docker_names[cid]
 
 
+def _win_service_map() -> dict[int, str]:
+    """Cached {pid: service_name} for running single-service Windows processes."""
+    global _win_svc_map, _win_svc_ts
+    now = time.monotonic()
+    with _win_svc_lock:
+        if now - _win_svc_ts < _WIN_SVC_TTL:
+            return _win_svc_map
+        counts: dict[int, list[str]] = {}
+        try:
+            for svc in psutil.win_service_iter():
+                try:
+                    info = svc.as_dict()
+                    pid = info.get("pid")
+                    if pid and info.get("status") == "running":
+                        counts.setdefault(int(pid), []).append(svc.name().lower())
+                except (psutil.Error, OSError):
+                    continue
+        except (PermissionError, OSError, psutil.Error):
+            pass
+        # Only attribute PIDs that host a single service; shared svchost PIDs fall through.
+        _win_svc_map = {pid: names[0] for pid, names in counts.items() if len(names) == 1}
+        _win_svc_ts = now
+        return _win_svc_map
+
+
+def _normalize_app_name(name: str) -> str:
+    clean = name.strip()
+    if clean.lower().endswith(".exe"):
+        clean = clean[:-4]
+    return clean.lower() or "other"
+
+
+def _resolve_windows_project(pid: int) -> str:
+    """Resolve a Windows PID to a group: service name, system, app name, or user-<name>."""
+    if pid in (0, 4):
+        return "system"
+    svc = _win_service_map().get(pid)
+    if svc:
+        return svc
+    try:
+        proc = psutil.Process(pid)
+        name = proc.name()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return "other"
+
+    if name.lower() in _WIN_SYSTEM_PROCS:
+        return "system"
+
+    mode = getattr(config, "WINDOWS_PROCESS_GROUPING", "app")
+    if mode == "user":
+        try:
+            raw_user = proc.username() or ""
+            user = raw_user.split("\\")[-1].strip().lower()
+            if user in _WIN_SYSTEM_USERS:
+                return "system"
+            if user:
+                return f"user-{user}"
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            pass
+
+    return _normalize_app_name(name)
+
+
 def resolve_project(pid: int) -> str:
-    """The pid's cgroup group (not its final project: rules are applied by the caller)."""
+    """The pid's group (not its final project: rules are applied by the caller)."""
     try:
         with open(f"/proc/{pid}/cgroup") as f:
             kind, name = parse_cgroup(f.read())
     except OSError:
+        if os.name == "nt":
+            return _resolve_windows_project(pid)
         return "other"
     if kind == "docker":
         name = _docker_name(name)

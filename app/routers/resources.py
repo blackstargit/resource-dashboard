@@ -9,7 +9,7 @@ import asyncio
 import os
 import time
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 
 from app.core.config import ALLOW_PROCESS_KILL, API_V1_PREFIX
@@ -63,7 +63,11 @@ async def resource_health_check():
 
 
 @router.get("/processes")
-def get_process_list(limit: int = 25, sort_by: str = "cpu"):
+def get_process_list(
+    limit: int = 25,
+    sort_by: str = "cpu",
+    search: str = Query(default="", max_length=100),
+):
     """Return the top N processes sorted by cpu, memory, or gpu_memory.
 
     Plain `def` on purpose: the process walk, cgroup/cmdline reads and `list_rules()`
@@ -72,7 +76,7 @@ def get_process_list(limit: int = 25, sort_by: str = "cpu"):
     if sort_by not in ("cpu", "memory", "gpu_memory"):
         sort_by = "cpu"
     limit = max(1, min(100, limit))
-    return JSONResponse(content=get_top_processes(limit=limit, sort_by=sort_by))
+    return JSONResponse(content=get_top_processes(limit=limit, sort_by=sort_by, search=search))
 
 
 @router.delete("/processes/{pid}")

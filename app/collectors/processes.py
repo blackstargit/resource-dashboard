@@ -56,18 +56,19 @@ def get_process_stats() -> dict:
         return {"error": str(exc)}
 
 
-def get_top_processes(limit: int = 25, sort_by: str = "cpu") -> Dict[str, Any]:
+def get_top_processes(limit: int = 25, sort_by: str = "cpu", search: str = "") -> Dict[str, Any]:
     """
     Return the top N processes sorted by cpu, memory, or gpu_memory.
 
-    GPU memory is cross-referenced from NVML/PDH via get_gpu_process_info().
-    Zombie processes and Windows System Idle Process (PID 0) are skipped.
-    Dead PIDs are evicted from the cache.
+    When `search` is non-empty, filters all live host processes by case-insensitive
+    substring match on name or PID before slicing to `limit`, keeping wire payload
+    and per-PID cmdline/project lookups bounded to at most `limit` rows.
     """
     if not PSUTIL_AVAILABLE:
         return {
             "processes": [],
             "total_shown": 0,
+            "total_matched": 0,
             "sort_by": sort_by,
             "gpu_available": NVML_AVAILABLE,
             "timestamp": 0.0,
@@ -122,6 +123,14 @@ def get_top_processes(limit: int = 25, sort_by: str = "cpu") -> Dict[str, Any]:
     for pid in set(_process_cache) - seen_pids:
         _process_cache.pop(pid, None)
 
+    query = search.strip().lower()
+    if query:
+        processes = [
+            p for p in processes
+            if query in p["name"].lower() or query in str(p["pid"])
+        ]
+    total_matched = len(processes)
+
     sort_key = {
         "cpu": lambda p: p["cpu_percent"],
         "memory": lambda p: p["memory_mb"],
@@ -147,7 +156,8 @@ def get_top_processes(limit: int = 25, sort_by: str = "cpu") -> Dict[str, Any]:
 
     return {
         "processes": top,
-        "total_shown": min(len(processes), limit),
+        "total_shown": len(top),
+        "total_matched": total_matched,
         "sort_by": sort_by,
         "gpu_available": NVML_AVAILABLE or bool(gpu_map),
         "timestamp": time.time(),

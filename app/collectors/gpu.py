@@ -1,12 +1,12 @@
 """
 app/collectors/gpu.py
 =====================
-NVIDIA GPU statistics via pynvml, with a WMI fallback for
-non-NVIDIA GPUs on Windows (Intel/AMD, no utilisation data).
+NVIDIA GPU statistics via pynvml, with a native Windows DXGI/winreg + PDH
+path for non-NVIDIA GPUs (Intel/AMD) and WDDM per-process VRAM attribution.
 """
-import json
-import platform
+import os
 from app.core.logging import get_logger
+from app.collectors._win_gpu import get_win_adapters, get_win_gpu_telemetry
 
 logger = get_logger("collectors.gpu")
 
@@ -108,38 +108,40 @@ def get_gpu_stats() -> list:
             if not gpu_stats:
                 gpu_stats.append({"error": str(exc)})
 
-    # 2. WMI fallback — Windows only, fills in Intel/AMD GPUs missed by NVML
-    if platform.system() == "Windows":
-        import subprocess
+    # 2. Windows native fallback — fills in Intel/AMD GPUs missed by NVML
+    if os.name == "nt":
         try:
-            cmd = (
-                'powershell "Get-CimInstance Win32_VideoController '
-                '| Select-Object Name, AdapterRAM | ConvertTo-Json"'
-            )
-            result = subprocess.run(cmd, capture_output=True, text=True, shell=True)
-            if result.returncode == 0 and result.stdout.strip():
-                wmi_data = json.loads(result.stdout)
-                if isinstance(wmi_data, dict):
-                    wmi_data = [wmi_data]
-
+            adapters = get_win_adapters()
+            extra = [
+                a for a in adapters
+                if not any(a["name"] in nv or nv in a["name"] for nv in nvml_gpu_names)
+            ]
+            if extra:
+                telem = get_win_gpu_telemetry()
                 next_id = len(gpu_stats)
-                for item in wmi_data:
-                    name = item.get("Name", "Unknown GPU")
-                    # Skip GPUs already captured by NVML
-                    if any(name in nv or nv in name for nv in nvml_gpu_names):
-                        continue
-                    ram_bytes = item.get("AdapterRAM") or 0
+                for a in extra:
+                    luid = a.get("luid")
+                    total_bytes = a.get("vram_bytes") or 0
+                    total_gb = round(total_bytes / (1024**3), 2)
+                    load = telem["adapter_util"].get(luid) if luid else None
+                    used_bytes = telem["adapter_mem"].get(luid) if luid else None
+                    used_gb = round(used_bytes / (1024**3), 2) if used_bytes is not None else None
+                    mem_pct = (
+                        round((used_bytes / total_bytes) * 100, 2)
+                        if (used_bytes is not None and total_bytes > 0)
+                        else None
+                    )
                     gpu_stats.append({
                         "gpu_id": next_id,
-                        "name": name,
-                        "load_percent": 0,
-                        "memory_used_gb": 0,
-                        "memory_total_gb": round(ram_bytes / (1024**3), 2),
-                        "memory_percent": 0,
-                        "temp_celsius": 0,
+                        "name": a["name"],
+                        "load_percent": load,
+                        "memory_used_gb": used_gb,
+                        "memory_total_gb": total_gb,
+                        "memory_percent": mem_pct,
+                        "temp_celsius": None,
                     })
                     next_id += 1
-        except (json.JSONDecodeError, Exception) as exc:
+        except Exception as exc:
             logger.error("Error getting Windows GPU stats: %s", exc)
 
     return gpu_stats
@@ -148,33 +150,47 @@ def get_gpu_stats() -> list:
 def get_gpu_process_info() -> dict:
     """
     Return {pid: {gpu_memory_mb, gpu_id}} for every GPU-using process.
-    Returns an empty dict if NVML is unavailable.
+    On Windows WDDM, NVML often returns usedGpuMemory=None; PDH Dedicated Usage
+    fills in the per-process VRAM when performance counters are available.
     """
-    if not NVML_AVAILABLE:
-        return {}
-
     result: dict = {}
-    try:
-        for i in range(nvmlDeviceGetCount()):
-            try:
-                handle = nvmlDeviceGetHandleByIndex(i)
-                for proc_list_fn in (
-                    nvmlDeviceGetComputeRunningProcesses,
-                    nvmlDeviceGetGraphicsRunningProcesses,
-                ):
-                    try:
-                        procs = proc_list_fn(handle)
-                    except NVMLError:
-                        continue
-                    for p in procs:
-                        mem_mb = round(p.usedGpuMemory / (1024**2), 1) if p.usedGpuMemory else 0.0
-                        existing = result.get(p.pid)
-                        if existing is None or mem_mb > existing["gpu_memory_mb"]:
-                            result[p.pid] = {"gpu_memory_mb": mem_mb, "gpu_id": i}
-            except NVMLError:
-                continue
-    except Exception as exc:
-        logger.error("Error getting GPU process info: %s", exc)
+    pdh_proc_mem = get_win_gpu_telemetry()["proc_mem"] if os.name == "nt" else {}
+
+    if NVML_AVAILABLE:
+        try:
+            for i in range(nvmlDeviceGetCount()):
+                try:
+                    handle = nvmlDeviceGetHandleByIndex(i)
+                    for proc_list_fn in (
+                        nvmlDeviceGetComputeRunningProcesses,
+                        nvmlDeviceGetGraphicsRunningProcesses,
+                    ):
+                        try:
+                            procs = proc_list_fn(handle)
+                        except NVMLError:
+                            continue
+                        for p in procs:
+                            if p.usedGpuMemory is not None:
+                                mem_mb: float | None = round(p.usedGpuMemory / (1024**2), 1)
+                            elif p.pid in pdh_proc_mem:
+                                mem_mb = round(pdh_proc_mem[p.pid] / (1024**2), 1)
+                            else:
+                                mem_mb = None
+                            existing = result.get(p.pid)
+                            if existing is None or (
+                                mem_mb is not None
+                                and (existing["gpu_memory_mb"] is None or mem_mb > existing["gpu_memory_mb"])
+                            ):
+                                result[p.pid] = {"gpu_memory_mb": mem_mb, "gpu_id": i}
+                except NVMLError:
+                    continue
+        except Exception as exc:
+            logger.error("Error getting GPU process info: %s", exc)
+
+    # Also surface GPU-using processes from PDH (covers Intel/AMD GPUs and WDDM processes).
+    for pid, used_bytes in pdh_proc_mem.items():
+        if pid not in result:
+            result[pid] = {"gpu_memory_mb": round(used_bytes / (1024**2), 1), "gpu_id": None}
 
     return result
 

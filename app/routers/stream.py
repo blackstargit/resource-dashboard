@@ -7,21 +7,14 @@ All routes are prefixed at /api/v1/resources.
 """
 import asyncio
 import json
-import time
 from typing import Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
 from app.core.config import API_V1_PREFIX
-from app.collectors.cpu import get_cpu_stats
-from app.collectors.ram import get_ram_stats
-from app.collectors.disk import get_disk_stats, get_all_disks
-from app.collectors.gpu import get_gpu_stats
-from app.collectors.network import get_network_stats
-from app.collectors.processes import get_process_stats
-from app.collectors.system import get_system_stats
 from app.core.logging import get_logger
+from app.routers.resources import collect_snapshot
 
 logger = get_logger("routers.stream")
 
@@ -29,7 +22,7 @@ router = APIRouter(prefix=f"{API_V1_PREFIX}/resources")
 
 
 @router.get("/stats/stream")
-async def stream_system_stats(interval: Optional[float] = 1.0):
+async def stream_system_stats(request: Request, interval: Optional[float] = 1.0):
     """
     Stream system resource statistics as Server-Sent Events.
 
@@ -37,23 +30,23 @@ async def stream_system_stats(interval: Optional[float] = 1.0):
       interval  — poll interval in seconds (clamped to 0.1 – 10.0, default 1.0)
     """
     interval = max(0.1, min(10.0, interval or 1.0))
+    shutdown_event: asyncio.Event | None = getattr(request.app.state, "shutdown_event", None)
 
     async def generate():
         try:
             while True:
-                payload = {
-                    "cpu": get_cpu_stats(),
-                    "ram": get_ram_stats(),
-                    "disk": get_disk_stats(),
-                    "disks": get_all_disks(),
-                    "gpus": get_gpu_stats(),
-                    "network": get_network_stats(),
-                    "process": get_process_stats(),
-                    "system": get_system_stats(),
-                    "timestamp": time.time(),
-                }
+                if (shutdown_event and shutdown_event.is_set()) or await request.is_disconnected():
+                    break
+                payload = await asyncio.to_thread(collect_snapshot)
                 yield f"data: {json.dumps(payload)}\n\n"
-                await asyncio.sleep(interval)
+                if shutdown_event is not None:
+                    try:
+                        await asyncio.wait_for(shutdown_event.wait(), timeout=interval)
+                        break
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(interval)
         except asyncio.CancelledError:
             logger.info("SSE stream cancelled by client.")
         except Exception as exc:

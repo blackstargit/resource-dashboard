@@ -7,10 +7,11 @@ Call create_app() to get a fully wired application instance.
 This keeps application setup out of main.py so it is easy to
 import in tests or other entry points without running the server.
 """
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.core import auth
@@ -32,10 +33,14 @@ PUBLIC_PATHS = {
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.shutdown_event = asyncio.Event()
     init_history()
     stop = start_sampler()
-    yield
-    stop()
+    try:
+        yield
+    finally:
+        app.state.shutdown_event.set()
+        stop()
 
 
 def create_app() -> FastAPI:
@@ -99,7 +104,13 @@ def create_app() -> FastAPI:
     @app.get("/")
     async def serve_root():
         """Serve the React application entry point."""
-        return FileResponse(FRONTEND_DIST / "index.html")
+        index = FRONTEND_DIST / "index.html"
+        if not index.is_file():
+            return PlainTextResponse(
+                "Frontend build not found. Run `pnpm build` inside frontend/ first.",
+                status_code=503,
+            )
+        return FileResponse(index)
 
     if FRONTEND_DIST.is_dir():
         app.mount(

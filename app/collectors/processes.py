@@ -149,7 +149,7 @@ def get_top_processes(limit: int = 25, sort_by: str = "cpu") -> Dict[str, Any]:
         "processes": top,
         "total_shown": min(len(processes), limit),
         "sort_by": sort_by,
-        "gpu_available": NVML_AVAILABLE,
+        "gpu_available": NVML_AVAILABLE or bool(gpu_map),
         "timestamp": time.time(),
     }
 

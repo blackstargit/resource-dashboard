@@ -5,16 +5,19 @@ REST endpoints for system resource statistics.
 
 All routes are prefixed at /api/v1/resources.
 """
+import asyncio
+import os
+import time
+
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 
 from app.core.config import ALLOW_PROCESS_KILL, API_V1_PREFIX
-import time
-
 from app.collectors.cpu import get_cpu_stats, PSUTIL_AVAILABLE
 from app.collectors.ram import get_ram_stats
 from app.collectors.disk import get_disk_stats, get_all_disks
 from app.collectors.gpu import get_gpu_stats, NVML_AVAILABLE
+from app.collectors._win_gpu import get_win_adapters
 from app.collectors.network import get_network_stats
 from app.collectors.processes import get_process_stats, get_top_processes, kill_process
 from app.collectors.system import get_system_stats
@@ -22,9 +25,8 @@ from app.collectors.system import get_system_stats
 router = APIRouter(prefix=f"{API_V1_PREFIX}/resources")
 
 
-@router.get("/stats")
-async def get_all_stats():
-    """Return a single snapshot of all system resource statistics."""
+def collect_snapshot() -> dict:
+    """Collect a full blocking resource snapshot (call via asyncio.to_thread)."""
     return {
         "cpu": get_cpu_stats(),
         "ram": get_ram_stats(),
@@ -38,16 +40,23 @@ async def get_all_stats():
     }
 
 
+@router.get("/stats")
+async def get_all_stats():
+    """Return a single snapshot of all system resource statistics."""
+    return await asyncio.to_thread(collect_snapshot)
+
+
 @router.get("/health")
 async def resource_health_check():
     """Report which monitoring capabilities are available on this host."""
+    gpu_ok = NVML_AVAILABLE or (os.name == "nt" and bool(get_win_adapters()))
     return {
         "status": "healthy",
         "capabilities": {
             "cpu_monitoring": PSUTIL_AVAILABLE,
             "ram_monitoring": PSUTIL_AVAILABLE,
             "disk_monitoring": PSUTIL_AVAILABLE,
-            "gpu_monitoring": NVML_AVAILABLE,
+            "gpu_monitoring": gpu_ok,
             "process_kill": ALLOW_PROCESS_KILL,
         },
     }

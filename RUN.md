@@ -51,11 +51,13 @@ docker compose logs -f
 
 ---
 
-## Deployment (Windows — Native Headless & GUI)
+## Deployment (Windows — Native)
+
+Windows deployment is intentionally split into two separate, standalone methods — pick the one that matches the machine (do not run both on the same port). Never use Docker Desktop on Windows for this app, since its containers only monitor the WSL2 Linux VM.
 
 Requires Python 3.12+, [uv](https://docs.astral.sh/uv/getting-started/installation/), Node 22+, and pnpm (`corepack enable`).
 
-**1. Install dependencies and build the frontend once:**
+**1. One-time setup (both modes):**
 
 ```powershell
 git submodule update --init --recursive
@@ -67,29 +69,45 @@ uv sync
 Copy-Item .env.example .env   # set ADMIN_USERNAME / ADMIN_PASSWORD (min 12 chars) and PORT
 ```
 
-**2. Choose how to run:**
+> **Long-lived local sessions:** Sessions persist in SQLite (`data/dashboard.db`) and browser `localStorage` across Windows restarts. For a personal PC, set `SESSION_TTL_SECONDS=31536000` (1 year) in `.env` so you rarely need to log in again.
 
-- **GUI (interactive desktop PC — System Tray):**
-  - Launch manually without a terminal window:
-    ```powershell
-    .\.venv\Scripts\pythonw.exe tray.py --open
-    ```
-    Double-click the tray icon to open the dashboard; right-click for status, **Restart Server**, **Open Log File**, and **Quit**.
-  - Auto-start at Windows login (Task Scheduler):
-    ```powershell
-    .\deploy\windows\install-gui.ps1 -StartNow          # standard user
-    .\deploy\windows\install-gui.ps1 -Elevated -StartNow # optional: elevated for full service/cmdline visibility
-    .\deploy\windows\install-gui.ps1 -Uninstall         # remove
-    ```
+**2a. Windows Desktop / GUI PC (System Tray at logon):**
 
-- **Headless (unattended PC / server — runs at boot before login):**
-  - Launch manually in a terminal: `uv run python main.py` (or windowless: `.\.venv\Scripts\pythonw.exe main.py`).
-  - Auto-start at boot as `SYSTEM` (run from an Administrator PowerShell):
-    ```powershell
-    .\deploy\windows\install-headless.ps1 -StartNow
-    .\deploy\windows\install-headless.ps1 -Uninstall    # remove
-    ```
-  - For LAN / remote access, set `HOST=0.0.0.0` in `.env` (or keep `HOST=127.0.0.1` behind a Cloudflare Tunnel). Logs rotate at `data\dashboard.log` (override via `LOG_FILE`).
+- Manual launch (no terminal window):
+  ```powershell
+  .\.venv\Scripts\pythonw.exe tray.py --open
+  ```
+  Double-click the tray icon to open the dashboard; right-click for status, **Restart Server**, **Open Log File**, and **Quit**.
+- Production auto-start at Windows logon (Task Scheduler):
+  ```powershell
+  .\deploy\windows\install-gui.ps1 -Elevated -StartNow   # recommended: highest privilege, no UAC prompt at logon
+  .\deploy\windows\install-gui.ps1 -StartNow             # standard user (limited visibility on elevated processes)
+  .\deploy\windows\install-gui.ps1 -Uninstall            # remove
+  ```
+
+**2b. Windows Server / Headless PC (Background at boot, before login):**
+
+- Manual launch: `uv run python main.py` (or windowless: `.\.venv\Scripts\pythonw.exe main.py`).
+- Production auto-start at system boot as `SYSTEM` (run from an Administrator PowerShell):
+  ```powershell
+  .\deploy\windows\install-headless.ps1 -StartNow
+  .\deploy\windows\install-headless.ps1 -Uninstall       # remove
+  ```
+- **Exposure:** Keep `HOST=127.0.0.1` for local-only or behind a Windows `cloudflared` tunnel + Cloudflare Access; for LAN access set `HOST=0.0.0.0` and allow `PORT` inbound on the Windows Firewall **Private** profile only.
+- **Logs:** Windowless runs rotate at `data\dashboard.log` (5 MB × 3, override via `LOG_FILE`). Routine `200 OK` `GET /api/v1/resources/processes` polling logs are suppressed automatically so the log file stays readable.
+
+**3. Updating on Windows:**
+
+Stop the task (`Stop-ScheduledTask -TaskName ResourceDashboard-GUI` or **Quit** in tray / `ResourceDashboard-Headless`), then:
+```powershell
+git pull
+git submodule update --init --recursive
+uv sync
+cd frontend; pnpm install --frozen-lockfile; pnpm build; cd ..
+```
+Then start the task again (`Start-ScheduledTask`).
+
+> **Possible future venues:** If needed later, the tray could be extended with a companion `--attach` mode (monitoring a separate 24/7 `SYSTEM` backend) or packaged as a standalone `.exe` for machines without Python/`uv`. For now, separate GUI and Headless native tasks keep operations simple and fast to iterate on.
 
 ---
 

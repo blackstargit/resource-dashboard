@@ -2,23 +2,23 @@
 
 A real-time system resource monitoring dashboard, tracking CPU, RAM, Disk, GPU usage, and running processes. The backend (Python/FastAPI) streams live stats over Server-Sent Events and serves the React frontend as static files, so the whole app runs as a single service.
 
-> **Platform support: Linux and Windows.** `python main.py` runs natively on both (FastAPI/uvicorn/psutil are cross-platform, `psutil.disk_usage` works with both `/` and `C:\`-style paths, and the GPU collector has a Windows WMI fallback for non-NVIDIA cards). The Docker Compose setup (host PID namespace + root filesystem bind mount) targets Linux hosts; on Windows it runs inside Docker Desktop's Linux VM rather than monitoring the Windows host directly. The old systemd unit is kept for reference in `archive/`; Docker is the supported deployment.
+> **Platform support: Linux and Windows.** Each environment uses its own native deployment path: **Linux** runs via Docker Compose (`pid: host` + `/host` bind mount); **Windows Desktop (GUI)** runs natively in the system tray at logon (`tray.py` + `deploy/windows/install-gui.ps1`); and **Windows Server (Headless)** runs natively at boot (`main.py` + `deploy/windows/install-headless.ps1`). Docker Desktop on Windows only monitors its WSL2 Linux VM rather than the Windows host. The old Linux systemd unit is kept for reference in `archive/`.
 
 ![Dashboard screenshot](./docs/screenshot.png)
 
 ## Features
 
 - **Live metrics** — CPU (overall + per-core, plus current/max frequency), RAM, disk usage & I/O, and multi-GPU stats (load, VRAM, temperature), all pushed over SSE at an adjustable interval.
-- **Process manager** — sortable top-process list (by CPU, memory, or GPU memory) with per-process GPU VRAM attribution, filterable by name/PID.
-- **Kill processes from the UI** — terminate a runaway process (SIGTERM) directly from the process table. The backend refuses to kill itself.
-- **Usage history** — per-project CPU, RAM and GPU usage over time: 1 h, 24 h, 7 d, 30 d, or **All** (labelled with the retention length; ranges longer than the retention are hidden). Processes are grouped by cgroup (Docker compose project, systemd unit, `user-<uid>`, `system`); project rules rename or merge them. A **group** rule maps a group to a project and relabels all history, past included. A **command** rule maps processes whose command line contains its text to a project; it applies to data sampled after it is added, and the longest matching command rule wins. A process's project is: command rule, else group rule, else its group. In History, group rules apply after command rules (single hop), so a command rule's project that equals a group rule's match is relabelled. Rules are managed in **Project rules** on the History page, or from the live process table, which shows each process's project and has an **Assign** action (whole group, or command text).
+- **Process manager** — sortable top-process list (by CPU, memory, or GPU memory) with per-process GPU VRAM attribution and host-wide search by name or PID.
+- **Kill processes from the UI** — terminate a runaway process (SIGTERM on Linux, `TerminateProcess` on Windows) directly from the process table. The backend refuses to kill itself.
+- **Usage history** — per-project CPU, RAM and GPU usage over time: 1 h, 24 h, 7 d, 30 d, or **All** (labelled with the retention length; ranges longer than the retention are hidden). On Linux, processes are grouped by cgroup (Docker compose project, systemd unit, `user-<uid>`, `system`); on Windows, dedicated services resolve by service name, kernel processes to `system`, and user apps by executable/app name (`WINDOWS_PROCESS_GROUPING=app`, default) or `user-<username>` (`user`). Project rules rename or merge groups. A **group** rule maps a group to a project and relabels all history, past included. A **command** rule maps processes whose command line contains its text to a project; it applies to data sampled after it is added, and the longest matching command rule wins. A process's project is: command rule, else group rule, else its group. In History, group rules apply after command rules (single hop), so a command rule's project that equals a group rule's match is relabelled. Rules are managed in **Project rules** on the History page, or from the live process table, which shows each process's project and has an **Assign** action (whole group, or command text).
 - **System info** — uptime, boot time, and battery status (on laptops).
 - **Self-monitoring** — the dashboard reports its own CPU/memory/thread usage, so you can see the observer's own footprint.
 - **Capability-aware** — the health endpoint reports which collectors (CPU/RAM/disk/GPU) are actually available on the host, and the UI degrades gracefully (e.g. "unavailable" GPU panels) when they aren't.
 
 > **Security note:** the dashboard requires a login, and the process-kill endpoint (`DELETE /api/v1/resources/processes/{pid}`) is additionally disabled unless you set `ALLOW_PROCESS_KILL=true`. If you serve this over plain HTTP, read [Serving over plain HTTP](#serving-over-plain-http) first.
 
-## Quick Start (Docker)
+## Quick Start (Linux — Docker)
 
 The whole app — frontend build + backend — runs as a single container.
 
@@ -58,23 +58,34 @@ The dashboard will be available at `http://localhost:8202`.
 
 The container monitors the **host** machine, not itself: it shares the host's PID namespace (process/CPU stats) and mounts the host's root filesystem read-only at `/host` (disk stats), so the numbers you see match what you'd get running the app directly on the host.
 
+## Quick Start (Windows — Native)
+
+Windows uses two separate native Task Scheduler paths (never Docker Desktop, which only monitors the WSL2 VM):
+
+- **GUI PC (system tray at logon):** `.\deploy\windows\install-gui.ps1 -Elevated -StartNow`
+- **Headless server (background at boot):** `.\deploy\windows\install-headless.ps1 -StartNow`
+
+See [RUN.md](./RUN.md) for prerequisites, frontend build steps, firewall/tunnel options, and future deployment ideas (such as pairing a headless backend with a companion tray monitor or packaged executable).
+
 ## Project Structure
 
 ```
 .
 ├── app/
-│   ├── app.py              # FastAPI factory: auth middleware, routers, SPA mount
-│   ├── collectors/         # cpu, ram, disk, gpu, network, processes, system
+│   ├── app.py              # FastAPI factory: auth middleware, routers, SPA mount, shutdown event
+│   ├── win_tray.py         # Zero-dependency Win32 system tray launcher (used by tray.py)
+│   ├── collectors/         # cpu, ram, disk, gpu (+ _win_gpu DXGI/PDH), network, processes, system
 │   ├── core/               # config (env), auth (HMAC signing scheme), db (SQLite connect), logging
 │   ├── history/            # projects (pid → group, rules), store (hist_* tables, rules), sampler (thread)
 │   └── routers/            # auth, resources, stream (SSE), history
-├── tests/                  # test_auth, test_history self-checks (plain scripts)
+├── tests/                  # test_auth, test_history, test_windows self-checks (plain scripts)
 ├── frontend/               # React dashboard (git submodule)
 ├── docs/                   # overview, screenshot
-├── RUN.md                  # deployment (Docker) + local development
-├── deploy/cloudflared.yml  # reference Cloudflare Tunnel ingress
+├── RUN.md                  # deployment (Linux Docker, Windows GUI, Windows Headless) + local dev
+├── deploy/                 # cloudflared.yml, windows/install-{gui,headless}.ps1
 ├── archive/                # superseded deployment files (systemd)
 ├── main.py                 # server entry point
+├── tray.py                 # Windows GUI system tray entry point
 └── seed.py                 # (re)seed the admin user from .env
 ```
 
@@ -88,10 +99,10 @@ Available environment variables (see `.env.example`):
 
 - `PORT`: Server port (default: 8202)
 - `HOST`: Server host (default: 127.0.0.1)
-- `DISK_PATH`: Filesystem path to report disk usage for (default: `/`). In Docker this points at the bind-mounted host root (`/host`).
+- `DISK_PATH`: Filesystem path to report disk usage for (default: `/` on Linux, `%SystemDrive%\` on Windows). In Docker this points at the bind-mounted host root (`/host`).
 - `ADMIN_USERNAME` / `ADMIN_PASSWORD`: The one dashboard user. Required (min 12 characters). Seeded into SQLite on startup.
-- `DB_PATH`: SQLite file holding the user, active sessions and the metrics history (default: `data/dashboard.db`; `/data/dashboard.db` on the `dashboard-data` volume in Docker).
-- `SESSION_TTL_SECONDS`: Session lifetime (default: 604800 — 7 days).
+- `DB_PATH`: SQLite file holding the user, active sessions and the metrics history (default: `data/dashboard.db`, resolved relative to the repo root; `/data/dashboard.db` on the `dashboard-data` volume in Docker).
+- `SESSION_TTL_SECONDS`: Session lifetime (default: 604800 — 7 days). Sessions survive OS and server restarts; raise e.g. to `31536000` (1 year) on a personal PC to avoid routine re-logins.
 - `PBKDF2_ITERATIONS`: Password-derivation cost (default: 300000). Also the cost an eavesdropper pays per password guess, so higher is safer — but the browser computes it too, so it is a UX trade (~1s on a laptop). Changing it requires re-seeding.
 - `SIGNATURE_WINDOW_SECONDS`: How far a client clock may drift from the server before requests are refused (default: 120).
 - `LOGIN_MAX_FAILURES` / `LOGIN_WINDOW_SECONDS`: Failed logins per IP before a lockout (default: 5 per 300s).
@@ -99,6 +110,8 @@ Available environment variables (see `.env.example`):
 - `HISTORY_RETENTION_DAYS`: Days of metrics history to keep (default: 90, min 1); the `all` range covers this span. The 1-minute window stays 7 days (or the retention, if shorter). Lowering it deletes older history at the next start.
 - `PROJECT_MAP` is gone; recreate those mappings as group rules in the UI.
 - `DOCKER_CONTAINERS_DIR`: Where Docker container metadata is read to name containers by compose project (default: `/var/lib/docker/containers`; `/host/var/lib/docker/containers` in Docker).
+- `WINDOWS_PROCESS_GROUPING`: Windows process grouping mode — `app` (normalized executable/app name, default) or `user` (`user-<username>`).
+- `LOG_FILE`: Optional rotating UTF-8 log file path (relative paths resolve against the repo root; windowless Windows runs default to `data/dashboard.log`).
 
 ## Authentication
 
@@ -163,7 +176,7 @@ All `/api/` endpoints below require a valid request signature and return `401` w
 - `GET /api/v1/resources/stats`: Current snapshot of all resource stats — CPU, RAM, disk, GPUs, backend process, system (JSON)
 - `GET /api/v1/resources/stats/stream`: Real-time resource stats stream (Server-Sent Events). Query param `interval` (seconds, clamped 0.1–10, default 1.0) sets the push rate.
 - `GET /api/v1/resources/health`: Health check — reports which collectors (`cpu_monitoring`, `ram_monitoring`, `disk_monitoring`, `gpu_monitoring`) are available on this host
-- `GET /api/v1/resources/processes`: Top processes. Query params `limit` (1–100, default 25) and `sort_by` (`cpu` | `memory` | `gpu_memory`). Each row includes its `group`, effective `project` (rules applied) and `cmdline` (≤ 300 chars, likely secrets such as `--password` values, `*_TOKEN=` pairs and URL passwords masked as `***`)
+- `GET /api/v1/resources/processes`: Top processes. Query params `limit` (1–100, default 25), `sort_by` (`cpu` | `memory` | `gpu_memory`), and `search` (optional, max 100 chars — filters all host processes by name or PID before slicing to `limit`, returning `total_matched`). Each row includes its `group`, effective `project` (rules applied) and `cmdline` (≤ 300 chars, likely secrets such as `--password` values, `*_TOKEN=` pairs and URL passwords masked as `***`)
 - `GET /api/v1/history`: Stored host and per-project usage. Query param `range` (`1h` | `24h` | `7d` | `30d` | `all`, default `24h`); `422` otherwise. Group rules are applied; the response includes `retention_days`
 - `GET /api/v1/history/processes`: Per-process usage for one project. Query params `range` (as above) and `project` (required, max 128 chars)
 - `GET /api/v1/history/rules`: Project rules, as `[{id, kind, match, project}]`

@@ -168,6 +168,26 @@ def test_process_search_beyond_limit():
     assert me in processes._process_cache
 
 
+def test_access_log_filter_hides_process_polling():
+    import logging as py_logging
+    from app.core import logging as app_logging
+
+    app_logging.install_access_log_filter()
+    flt = app_logging._access_filter
+
+    def _rec(method, path, status):
+        return py_logging.LogRecord(
+            "uvicorn.access", py_logging.INFO, "", 0,
+            '%s - "%s %s HTTP/%s" %d', ("127.0.0.1:1234", method, path, "1.1", status), None,
+        )
+
+    assert not flt.filter(_rec("GET", "/api/v1/resources/processes?sort_by=cpu&limit=25", 200))
+    assert flt.filter(_rec("GET", "/api/v1/resources/processes?sort_by=cpu&limit=25", 401))
+    assert flt.filter(_rec("GET", "/api/v1/resources/processes", 500))
+    assert flt.filter(_rec("DELETE", "/api/v1/resources/processes/1234", 200))
+    assert flt.filter(_rec("GET", "/api/v1/history?range=24h", 200))
+
+
 def test_system_identity_windows():
     info = system.get_system_stats()
     assert "error" not in info

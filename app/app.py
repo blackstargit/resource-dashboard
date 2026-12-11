@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.core import auth
 from app.core.config import API_V1_PREFIX, FRONTEND_DIST
-from app.core.logging import get_logger, setup_logging
+from app.core.logging import get_logger, install_access_log_filter, setup_logging
 from app.history.sampler import start_sampler
 from app.history.store import init_history
 from app.routers import auth as auth_router
@@ -33,6 +33,7 @@ PUBLIC_PATHS = {
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    install_access_log_filter()
     app.state.shutdown_event = asyncio.Event()
     init_history()
     stop = start_sampler()

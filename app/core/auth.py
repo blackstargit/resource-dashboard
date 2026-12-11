@@ -21,6 +21,7 @@ import time
 from app.core.config import (
     ADMIN_PASSWORD,
     ADMIN_USERNAME,
+    API_V1_PREFIX,
     LOGIN_MAX_FAILURES,
     LOGIN_WINDOW_SECONDS,
     PBKDF2_ITERATIONS,
@@ -260,3 +261,50 @@ def is_locked_out(ip: str) -> bool:
 
 def clear_failures(ip: str) -> None:
     _failures.pop(ip, None)
+
+
+# -- HTTP middleware ----------------------------------------------------------
+# Everything else under /api/ must carry a valid request signature.
+PUBLIC_API_PATHS: frozenset[str] = frozenset({
+    f"{API_V1_PREFIX}/auth/challenge",
+    f"{API_V1_PREFIX}/auth/login",
+})
+
+
+def install_auth_middleware(
+    app,
+    public_paths: set[str] | frozenset[str] | None = None,
+) -> None:
+    """
+    Attach the HTTP auth gate and security headers middleware to a FastAPI app.
+
+    Credentials are read from headers, falling back to query parameters,
+    because EventSource cannot set headers and the SSE stream needs signing too.
+    """
+    from fastapi import Request
+    from fastapi.responses import JSONResponse
+
+    allowed_public = PUBLIC_API_PATHS if public_paths is None else frozenset(public_paths)
+
+    @app.middleware("http")
+    async def require_signature(request: Request, call_next):
+        path = request.url.path
+        if path.startswith("/api/") and path not in allowed_public:
+            q = request.query_params
+            h = request.headers
+            ok = verify_request(
+                session_id=h.get("X-Auth-Session") or q.get("s"),
+                method=request.method,
+                path=path,
+                ts=h.get("X-Auth-Timestamp") or q.get("t"),
+                nonce=h.get("X-Auth-Nonce") or q.get("n"),
+                sig=h.get("X-Auth-Signature") or q.get("g"),
+            )
+            if not ok:
+                return JSONResponse({"detail": "Not authenticated"}, status_code=401)
+
+        response = await call_next(request)
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response

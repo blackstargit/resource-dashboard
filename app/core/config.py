@@ -3,6 +3,7 @@ app/core/config.py
 ==================
 Central configuration — environment variables, path constants.
 """
+from dataclasses import dataclass
 import os
 from pathlib import Path
 from dotenv import load_dotenv
@@ -35,6 +36,106 @@ PORT: int = int(os.getenv("PORT", 8202))
 
 # ── API ───────────────────────────────────────────────────────────────────────
 API_V1_PREFIX: str = "/api/v1"
+
+# ── Node & Profile ────────────────────────────────────────────────────────────
+DEFAULT_NODE_ID: str = "local"
+NODE_ID: str = os.getenv("NODE_ID", DEFAULT_NODE_ID).strip() or DEFAULT_NODE_ID
+
+VALID_PROFILES: tuple[str, ...] = ("standalone", "desktop", "agent", "hub")
+APP_PROFILE: str = os.getenv("APP_PROFILE", "standalone").strip().lower() or "standalone"
+
+
+def _optional_bool_env(name: str) -> bool | None:
+    raw = os.getenv(name)
+    if raw is None:
+        return None
+    val = raw.strip().lower()
+    if val in ("true", "1", "yes"):
+        return True
+    if val in ("false", "0", "no"):
+        return False
+    return None
+
+
+@dataclass(frozen=True)
+class AppFeatures:
+    profile: str
+    enable_auth: bool
+    enable_ui: bool
+    enable_history: bool
+    enable_desktop: bool
+    enable_nodes_api: bool
+
+
+_PROFILE_PRESETS: dict[str, AppFeatures] = {
+    "standalone": AppFeatures(
+        profile="standalone",
+        enable_auth=True,
+        enable_ui=True,
+        enable_history=True,
+        enable_desktop=False,
+        enable_nodes_api=True,
+    ),
+    "desktop": AppFeatures(
+        profile="desktop",
+        enable_auth=True,
+        enable_ui=True,
+        enable_history=True,
+        enable_desktop=True,
+        enable_nodes_api=True,
+    ),
+    "agent": AppFeatures(
+        profile="agent",
+        enable_auth=True,
+        enable_ui=False,
+        enable_history=False,
+        enable_desktop=False,
+        enable_nodes_api=True,
+    ),
+    "hub": AppFeatures(
+        profile="hub",
+        enable_auth=True,
+        enable_ui=True,
+        enable_history=True,
+        enable_desktop=False,
+        enable_nodes_api=True,
+    ),
+}
+
+
+def resolve_features(
+    profile: str | None = None,
+    *,
+    enable_history: bool | None = None,
+    enable_ui: bool | None = None,
+) -> AppFeatures:
+    prof = (profile if profile is not None else APP_PROFILE).strip().lower() or "standalone"
+    if prof not in VALID_PROFILES:
+        raise ValueError(f"Unknown APP_PROFILE {prof!r}; expected one of {VALID_PROFILES}")
+
+    base = _PROFILE_PRESETS[prof]
+    env_history = _optional_bool_env("ENABLE_HISTORY")
+    env_ui = _optional_bool_env("ENABLE_UI")
+
+    resolved_history = (
+        enable_history
+        if enable_history is not None
+        else (env_history if env_history is not None else base.enable_history)
+    )
+    resolved_ui = (
+        enable_ui
+        if enable_ui is not None
+        else (env_ui if env_ui is not None else base.enable_ui)
+    )
+
+    return AppFeatures(
+        profile=prof,
+        enable_auth=base.enable_auth,
+        enable_ui=resolved_ui,
+        enable_history=resolved_history,
+        enable_desktop=base.enable_desktop,
+        enable_nodes_api=base.enable_nodes_api,
+    )
 
 # ── Auth ──────────────────────────────────────────────────────────────────────
 # The single dashboard user. Seeded into SQLite by seed.py / on startup.

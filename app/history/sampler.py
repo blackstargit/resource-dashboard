@@ -13,6 +13,7 @@ It keeps its own psutil baselines and never calls the live-stream collectors,
 whose delta state belongs to the stream. The thread is the only writer of
 that state.
 """
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -64,9 +65,10 @@ def aggregate(samples: list[Sample]) -> MinuteRows:
         rows = [g for s in samples for g in s.gpus if g["gpu"] == gid]
         util_avg, util_max = _avg_max([g["util"] for g in rows], n)
         mem_avg, mem_max = _avg_max([g["mem_mb"] for g in rows], n)
+        temps = [g["temp"] for g in rows if g["temp"] is not None]
         gpus.append({"gpu": gid, "util_avg": util_avg, "util_max": util_max,
                      "mem_avg_mb": mem_avg, "mem_max_mb": mem_max,
-                     "temp_max": max(g["temp"] for g in rows)})
+                     "temp_max": max(temps) if temps else None})
 
     projects, processes = [], []
     for name in sorted({k for s in samples for k in s.projects}):
@@ -122,33 +124,44 @@ class _Collector:
             self.rules_t = now
 
         ct = psutil.cpu_times()
-        def idle_total(c):  # guest time is already inside user, so don't count it twice
-            return (c.idle + getattr(c, "iowait", 0),
-                    sum(c) - getattr(c, "guest", 0) - getattr(c, "guest_nice", 0))
+        def idle_total(c):
+            # Linux: guest time is already inside user.
+            # Windows: interrupt and dpc are already inside system.
+            if os.name == "nt":
+                total = sum(c) - getattr(c, "interrupt", 0) - getattr(c, "dpc", 0)
+            else:
+                total = sum(c) - getattr(c, "guest", 0) - getattr(c, "guest_nice", 0)
+            return (c.idle + getattr(c, "iowait", 0), total)
         i0, t0 = idle_total(self.cpu_times)
         i1, t1 = idle_total(ct)
-        cpu = 100 * (1 - (i1 - i0) / (t1 - t0)) if t1 > t0 else 0.0
+        cpu = max(0.0, min(100.0, 100 * (1 - (i1 - i0) / (t1 - t0)))) if t1 > t0 else 0.0
         self.cpu_times = ct
 
         net = psutil.net_io_counters()
-        rx = max(net.bytes_recv - self.net.bytes_recv, 0) / dt
-        tx = max(net.bytes_sent - self.net.bytes_sent, 0) / dt
+        if net and self.net:
+            rx = max(net.bytes_recv - self.net.bytes_recv, 0) / dt
+            tx = max(net.bytes_sent - self.net.bytes_sent, 0) / dt
+        else:
+            rx = tx = 0.0
         self.net = net
 
         gpu_stats = [g for g in get_gpu_stats() if "error" not in g]
-        gpus = [{"gpu": g["gpu_id"], "util": g["load_percent"],
-                 "mem_mb": g["memory_used_gb"] * 1024, "temp": g["temp_celsius"]} for g in gpu_stats]
+        gpus = [{"gpu": g["gpu_id"], "util": g.get("load_percent") or 0.0,
+                 "mem_mb": (g.get("memory_used_gb") or 0.0) * 1024,
+                 "temp": g.get("temp_celsius")} for g in gpu_stats]
         gpu_mem = get_gpu_process_info()
         gpu_util = get_gpu_process_util(int(self.t * 1e6))
         n_gpu = len(gpu_stats) or 1
 
         projects: dict[str, dict] = {}
-        live = set(psutil.pids())
+        is_windows = os.name == "nt"
+        live = {pid for pid in psutil.pids() if not (is_windows and pid == 0)}
         for pid in list(self.procs.keys() - live):
             del self.procs[pid]
         for pid in live:
             try:
-                if pid not in self.procs:
+                cached = self.procs.get(pid)
+                if cached is None or not cached[0].is_running():
                     proc = psutil.Process(pid)
                     cmd, group = read_cmdline(proc), resolve_project(pid)
                     self.procs[pid] = (proc, cmd, group, command_project(cmd, self.command_rules) or group)
@@ -160,7 +173,7 @@ class _Collector:
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 self.procs.pop(pid, None)
                 continue
-            gm = gpu_mem.get(pid, {}).get("gpu_memory_mb", 0)
+            gm = gpu_mem.get(pid, {}).get("gpu_memory_mb") or 0.0
             gu = gpu_util.get(pid, 0) / n_gpu
             prj = projects.setdefault(project, {"cpu": 0, "ram_mb": 0, "gpu_util": 0, "gpu_mem_mb": 0, "procs": {}})
             pr = prj["procs"].setdefault(name, {"cpu": 0, "ram_mb": 0, "gpu_mem_mb": 0})

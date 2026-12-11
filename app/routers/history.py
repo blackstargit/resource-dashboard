@@ -10,10 +10,11 @@ import time
 from typing import Annotated, Literal
 
 import psutil
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, StringConstraints
 
 from app.collectors.gpu import get_gpu_stats, has_gpu_telemetry
+from app.core import config
 from app.core.config import API_V1_PREFIX
 from app.history.store import add_rule, delete_rule, list_rules, query_history, query_processes
 
@@ -33,23 +34,45 @@ def _gpu_count() -> int:
     return len([g for g in get_gpu_stats() if has_gpu_telemetry(g)]) or 1
 
 
+def _local_node_id(request: Request) -> str:
+    app = getattr(request, "app", None)
+    state = getattr(app, "state", None)
+    return getattr(state, "node_id", config.NODE_ID) if state is not None else config.NODE_ID
+
+
 @router.get("")
-def get_history(range: Range = "24h"):
+def get_history(request: Request, range: Range = "24h"):
     """Host and per-project usage over the given range."""
-    return query_history(range, time.time(), psutil.cpu_count() or 1, _gpu_count())
+    return query_history(
+        range,
+        time.time(),
+        psutil.cpu_count() or 1,
+        _gpu_count(),
+        node_id=_local_node_id(request),
+    )
 
 
 @router.get("/processes")
-def get_history_processes(range: Range = "24h", project: str = Query(max_length=128)):
+def get_history_processes(
+    request: Request,
+    range: Range = "24h",
+    project: str = Query(max_length=128),
+):
     """Per-process usage for one project over the given range."""
-    procs = query_processes(range, project, time.time(), psutil.cpu_count() or 1)
+    procs = query_processes(
+        range,
+        project,
+        time.time(),
+        psutil.cpu_count() or 1,
+        node_id=_local_node_id(request),
+    )
     return {"project": project, "processes": procs}
 
 
 @router.get("/rules")
-def get_rules():
+def get_rules(request: Request):
     """All project rules (group rules relabel history; command rules apply to new samples)."""
-    return list_rules()
+    return list_rules(node_id=_local_node_id(request))
 
 
 @router.post("/rules")

@@ -11,6 +11,7 @@ when running without a console or when LOG_FILE is configured.
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import re
 import sys
 
 from app.core.config import API_V1_PREFIX, DEFAULT_LOG_FILE, LOG_FILE
@@ -19,6 +20,9 @@ _configured = False
 _active_log_file: str | None = None
 _LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 _QUIET_GET_PREFIX = f"{API_V1_PREFIX}/resources/processes"
+_QUIET_NODES_PROCESSES_RE = re.compile(
+    rf"^{re.escape(API_V1_PREFIX)}/nodes/[^/]+/processes$"
+)
 
 
 class _QuietPollingAccessFilter(logging.Filter):
@@ -28,8 +32,10 @@ class _QuietPollingAccessFilter(logging.Filter):
         args = record.args
         if isinstance(args, tuple) and len(args) >= 5:
             method, full_path, status = args[1], str(args[2]), args[4]
-            if method == "GET" and status == 200 and full_path.startswith(_QUIET_GET_PREFIX):
-                return False
+            if method == "GET" and status == 200:
+                path = full_path.split("?", 1)[0]
+                if path == _QUIET_GET_PREFIX or _QUIET_NODES_PROCESSES_RE.match(path):
+                    return False
         return True
 
 

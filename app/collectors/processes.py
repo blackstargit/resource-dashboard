@@ -9,6 +9,7 @@ requests so that cpu_percent() has a meaningful prior-interval baseline
 """
 import os
 import sqlite3
+import threading
 import time
 from typing import Any, Dict
 
@@ -36,6 +37,16 @@ _process_cache: Dict[int, Any] = {}
 # Immutable per-PID metadata: pid -> (grouping_mode, raw_cmdline, redacted_cmdline, group).
 _meta_cache: Dict[int, tuple[str, str, str, str]] = {}
 
+_self_proc_lock = threading.Lock()
+_self_proc: Any = None
+if PSUTIL_AVAILABLE:
+    try:
+        _self_proc = psutil.Process()
+        _self_proc.cpu_percent(interval=None)
+    except Exception as exc:
+        logger.debug("Initial self-process CPU prime failed: %s", exc)
+        _self_proc = None
+
 
 def get_process_stats() -> dict:
     """Return CPU and memory stats for the current (backend) process."""
@@ -43,18 +54,27 @@ def get_process_stats() -> dict:
         return {"error": "psutil not available"}
 
     try:
-        proc = psutil.Process()
-        if hasattr(proc, "num_fds"):
-            open_handles = proc.num_fds()
-        elif hasattr(proc, "num_handles"):
-            open_handles = proc.num_handles()
-        else:
-            open_handles = None
+        global _self_proc
+        with _self_proc_lock:
+            if _self_proc is None:
+                _self_proc = psutil.Process()
+                _self_proc.cpu_percent(interval=None)
+            proc = _self_proc
+            cpu_pct = proc.cpu_percent(interval=None)
+            mem_info = proc.memory_info()
+            mem_pct = proc.memory_percent()
+            num_threads = proc.num_threads()
+            if hasattr(proc, "num_fds"):
+                open_handles = proc.num_fds()
+            elif hasattr(proc, "num_handles"):
+                open_handles = proc.num_handles()
+            else:
+                open_handles = None
         return {
-            "cpu_percent": round(proc.cpu_percent(interval=0.1), 2),
-            "memory_mb": round(proc.memory_info().rss / (1024**2), 2),
-            "memory_percent": round(proc.memory_percent(), 2),
-            "num_threads": proc.num_threads(),
+            "cpu_percent": round(cpu_pct, 2),
+            "memory_mb": round(mem_info.rss / (1024**2), 2),
+            "memory_percent": round(mem_pct, 2),
+            "num_threads": num_threads,
             "num_fds": open_handles,
         }
     except Exception as exc:

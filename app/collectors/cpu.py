@@ -4,6 +4,7 @@ app/collectors/cpu.py
 CPU usage, frequency, load average and temperature via psutil.
 """
 import os
+import threading
 
 from app.core.logging import get_logger
 
@@ -16,6 +17,14 @@ except ImportError:
     psutil = None  # type: ignore[assignment]
     PSUTIL_AVAILABLE = False
     logger.warning("psutil not available — CPU monitoring disabled.")
+
+_cpu_lock = threading.Lock()
+
+if PSUTIL_AVAILABLE:
+    try:
+        psutil.cpu_percent(interval=None, percpu=True)
+    except Exception as exc:
+        logger.debug("Initial CPU percent prime failed: %s", exc)
 
 
 def _cpu_temp() -> float | None:
@@ -55,7 +64,8 @@ def get_cpu_stats() -> dict:
         return {"error": "psutil not available"}
 
     try:
-        per_core = psutil.cpu_percent(interval=0.1, percpu=True)
+        with _cpu_lock:
+            per_core = psutil.cpu_percent(interval=None, percpu=True)
         cpu_freq = psutil.cpu_freq()
         return {
             "percent": round(sum(per_core) / len(per_core), 2) if per_core else 0.0,

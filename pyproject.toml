@@ -10,3 +10,9 @@ dependencies = [
     "python-dotenv>=1.2.2",
     "uvicorn[standard]>=0.51.0",
 ]
+
+[dependency-groups]
+build = [
+    "nuitka>=2.6",
+    "ordered-set>=4.1.0",
+]

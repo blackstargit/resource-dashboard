@@ -53,7 +53,31 @@ docker compose logs -f
 
 ## Deployment (Windows — Native)
 
-Windows deployment is intentionally split into two separate, standalone methods — pick the one that matches the machine (do not run both on the same port). Never use Docker Desktop on Windows for this app, since its containers only monitor the WSL2 Linux VM.
+Windows deployment supports three standalone paths — pick the one that matches the machine (do not run multiple instances on the same port). Never use Docker Desktop on Windows for this app, since its containers only monitor the WSL2 Linux VM.
+
+### Option A: Windows Installer (`.exe` — Recommended for PC distribution)
+
+Builds a compiled native x64 executable via **Nuitka** (`--standalone`, no Python source code shipped) packaged inside a production **Inno Setup 6** installer (`dist\ResourceDashboard-Setup-<version>.exe`). Target PCs need **no Python, Node, uv, or git**.
+
+**One-time build PC prerequisites:**
+- Python 3.12+ with [uv](https://docs.astral.sh/uv/getting-started/installation/), Node 22+ with pnpm (`corepack enable`).
+- [Inno Setup 6](https://jrsoftware.org/isinfo.php): `winget install JRSoftware.InnoSetup` (Nuitka automatically downloads portable MinGW64 on first compile).
+
+**Build the installer:**
+
+```powershell
+.\deploy\windows\build-installer.ps1
+# Useful flags: -SkipFrontend (reuse frontend/dist), -SkipInstaller (Nuitka .exe only), -Clean
+```
+
+**Install & Upgrade on any Windows PC:**
+- **First install:** Run `ResourceDashboard-Setup-<version>.exe`. Setup asks for UAC once, installs compiled binaries to `C:\Program Files\ResourceDashboard`, walks through an **Account & Port Setup** page (seeding the PBKDF2 verifier straight into SQLite — no plaintext password is ever saved on disk), registers an elevated `ResourceDashboard-GUI` AtLogOn task (auto-starts silently in the system tray with no UAC prompt), and launches the dashboard.
+- **Data & logs:** Stored privately per user in `%LOCALAPPDATA%\ResourceDashboard\` (`config.env`, `data\dashboard.db`, `data\dashboard.log`) with a 1-year session TTL (`SESSION_TTL_SECONDS=31536000`).
+- **Tray menu:** Double-click to open the dashboard; right-click for live status + version, **Start with Windows** toggle, **Restart Server**, **Open Log File**, and **Quit**.
+- **Upgrading:** Bump `version` in `pyproject.toml`, rebuild, and run the newer `ResourceDashboard-Setup-<new-version>.exe`. It automatically detects the existing install, gracefully shuts down the running tray (`--quit`), replaces old binaries, skips account setup (preserving history, sessions, and `config.env`), and relaunches. Supports silent upgrades via `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
+- **Uninstalling:** Standard Windows **Installed Apps** entry stops the tray, removes the startup task and binaries, and prompts whether to keep (default) or delete `%LOCALAPPDATA%\ResourceDashboard`.
+
+### Option B: Direct Source Setup (Developer PC / Headless Server)
 
 Requires Python 3.12+, [uv](https://docs.astral.sh/uv/getting-started/installation/), Node 22+, and pnpm (`corepack enable`).
 
@@ -77,8 +101,8 @@ Copy-Item .env.example .env   # set ADMIN_USERNAME / ADMIN_PASSWORD (min 12 char
   ```powershell
   .\.venv\Scripts\pythonw.exe tray.py --open
   ```
-  Double-click the tray icon to open the dashboard; right-click for status, **Restart Server**, **Open Log File**, and **Quit**.
-- Production auto-start at Windows logon (Task Scheduler):
+  Double-click the tray icon to open the dashboard; right-click for status, **Start with Windows**, **Restart Server**, **Open Log File**, and **Quit**.
+- Auto-start at Windows logon (Task Scheduler):
   ```powershell
   .\deploy\windows\install-gui.ps1 -Elevated -StartNow   # recommended: highest privilege, no UAC prompt at logon
   .\deploy\windows\install-gui.ps1 -StartNow             # standard user (limited visibility on elevated processes)
@@ -96,7 +120,7 @@ Copy-Item .env.example .env   # set ADMIN_USERNAME / ADMIN_PASSWORD (min 12 char
 - **Exposure:** Keep `HOST=127.0.0.1` for local-only or behind a Windows `cloudflared` tunnel + Cloudflare Access; for LAN access set `HOST=0.0.0.0` and allow `PORT` inbound on the Windows Firewall **Private** profile only.
 - **Logs:** Windowless runs rotate at `data\dashboard.log` (5 MB × 3, override via `LOG_FILE`). Routine `200 OK` `GET /api/v1/resources/processes` polling logs are suppressed automatically so the log file stays readable.
 
-**3. Updating on Windows:**
+**3. Updating a source checkout on Windows:**
 
 Stop the task (`Stop-ScheduledTask -TaskName ResourceDashboard-GUI` or **Quit** in tray / `ResourceDashboard-Headless`), then:
 ```powershell
@@ -106,8 +130,6 @@ uv sync
 cd frontend; pnpm install --frozen-lockfile; pnpm build; cd ..
 ```
 Then start the task again (`Start-ScheduledTask`).
-
-> **Possible future venues:** If needed later, the tray could be extended with a companion `--attach` mode (monitoring a separate 24/7 `SYSTEM` backend) or packaged as a standalone `.exe` for machines without Python/`uv`. For now, separate GUI and Headless native tasks keep operations simple and fast to iterate on.
 
 ---
 

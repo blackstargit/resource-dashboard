@@ -8,7 +8,7 @@ Not imported by `main.py` or `app/app.py` so headless server deployments
 never pull in desktop-only dependencies.
 """
 from app.desktop.server import ServerController, dashboard_url
-from app.desktop.tray import run_tray
+from app.desktop.tray import quit_running_tray, run_tray
 from app.desktop.widgets import DesktopWidget, WidgetManager
 
 __all__ = [
@@ -16,5 +16,6 @@ __all__ = [
     "ServerController",
     "WidgetManager",
     "dashboard_url",
+    "quit_running_tray",
     "run_tray",
 ]

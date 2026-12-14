@@ -450,6 +450,177 @@ def test_telemetry_hub_idle_and_fanout():
         hub.stop()
 
 
+def test_frozen_paths_and_version():
+    tmp_dir = Path(tempfile.mkdtemp())
+    prev = os.environ.get("RESOURCE_DASHBOARD_DATA_DIR")
+    try:
+        os.environ["RESOURCE_DASHBOARD_DATA_DIR"] = str(tmp_dir)
+        assert config._resolve_data_dir(is_frozen=True) == tmp_dir.resolve()
+        os.environ.pop("RESOURCE_DASHBOARD_DATA_DIR", None)
+
+        frozen_dir = config._resolve_data_dir(is_frozen=True)
+        if os.name == "nt":
+            assert frozen_dir.name == "ResourceDashboard", frozen_dir
+        else:
+            assert frozen_dir.name == ".resource-dashboard", frozen_dir
+
+        ver_dir = tmp_dir / "ver_test"
+        ver_dir.mkdir()
+        (ver_dir / "VERSION").write_text("9.8.7\n", encoding="utf-8")
+        assert config._load_app_version(ver_dir) == "9.8.7"
+        assert config.APP_VERSION
+    finally:
+        if prev is not None:
+            os.environ["RESOURCE_DASHBOARD_DATA_DIR"] = prev
+        else:
+            os.environ.pop("RESOURCE_DASHBOARD_DATA_DIR", None)
+
+
+def test_desktop_setup_cli_seed_and_config_env():
+    import json
+    import subprocess
+    import sys
+
+    from app.desktop.setup_cli import write_config_env
+
+    tmp_dir = Path(tempfile.mkdtemp())
+    cfg_path = tmp_dir / "config.env"
+
+    # Must refuse writing secrets into config.env.
+    try:
+        write_config_env(cfg_path, {"ADMIN_PASSWORD": "super-secret-password"})
+        assert False, "write_config_env must reject secret keys"
+    except ValueError:
+        pass
+
+    write_config_env(cfg_path, {"PORT": "8300", "CUSTOM_FLAG": "yes"})
+    text = cfg_path.read_text(encoding="utf-8")
+    assert "PORT=8300" in text
+    assert "CUSTOM_FLAG=yes" in text
+    assert "SESSION_TTL_SECONDS=31536000" in text
+
+    # Updating one key must preserve unrelated user keys.
+    write_config_env(cfg_path, {"PORT": "8301"})
+    text2 = cfg_path.read_text(encoding="utf-8")
+    assert "PORT=8301" in text2
+    assert "CUSTOM_FLAG=yes" in text2
+
+    # End-to-end tray.py CLI checks in an isolated data directory.
+    cli_data = Path(tempfile.mkdtemp())
+    env = os.environ.copy()
+    env.pop("ADMIN_USERNAME", None)
+    env.pop("ADMIN_PASSWORD", None)
+    env.pop("DB_PATH", None)
+    env.pop("LOG_FILE", None)
+    env["PBKDF2_ITERATIONS"] = "1000"
+
+    ver_proc = subprocess.run(
+        [sys.executable, "tray.py", "--version"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(config.BASE_DIR),
+    )
+    assert ver_proc.returncode == 0, ver_proc.stderr
+    assert ver_proc.stdout.strip() == config.APP_VERSION
+
+    chk_before = subprocess.run(
+        [sys.executable, "tray.py", "--data-dir", str(cli_data), "--check-user"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(config.BASE_DIR),
+    )
+    assert chk_before.returncode == 1, f"expected 1 before seed, got {chk_before.returncode}"
+
+    seed_json = cli_data / "seed.json"
+    seed_json.write_text(
+        json.dumps({"username": "deskadmin", "password": "desktop-seed-password-99", "port": 8311}),
+        encoding="utf-8",
+    )
+    seed_proc = subprocess.run(
+        [
+            sys.executable,
+            "tray.py",
+            "--data-dir",
+            str(cli_data),
+            "--seed",
+            "--seed-file",
+            str(seed_json),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(config.BASE_DIR),
+    )
+    assert seed_proc.returncode == 0, seed_proc.stderr
+    assert not seed_json.exists(), "temporary seed file must be deleted after seeding"
+
+    written_cfg = (cli_data / "config.env").read_text(encoding="utf-8")
+    assert "PORT=8311" in written_cfg
+    assert "desktop-seed-password-99" not in written_cfg
+    assert "ADMIN_PASSWORD" not in written_cfg
+
+    chk_after = subprocess.run(
+        [sys.executable, "tray.py", "--data-dir", str(cli_data), "--check-user"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(config.BASE_DIR),
+    )
+    assert chk_after.returncode == 0, chk_after.stderr
+
+    # Upgrade seed with no credentials keeps existing user cleanly.
+    upgrade_proc = subprocess.run(
+        [sys.executable, "tray.py", "--data-dir", str(cli_data), "--seed"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(config.BASE_DIR),
+    )
+    assert upgrade_proc.returncode == 0, upgrade_proc.stderr
+
+
+def test_startup_xml_parsing_and_quit_noop():
+    from app.desktop.startup import _parse_task_enabled_from_xml
+    from app.desktop.tray import quit_running_tray
+
+    ns = 'xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"'
+    xml_enabled = f"<Task {ns}><Settings><Enabled>true</Enabled></Settings></Task>"
+    xml_disabled = f"<Task {ns}><Settings><Enabled>false</Enabled></Settings></Task>"
+    xml_default = f"<Task {ns}><Settings><StartWhenAvailable>true</StartWhenAvailable></Settings></Task>"
+
+    assert _parse_task_enabled_from_xml(xml_enabled) is True
+    assert _parse_task_enabled_from_xml(xml_disabled) is False
+    assert _parse_task_enabled_from_xml(xml_default) is True
+    assert quit_running_tray(timeout=1.0) is True
+
+
+def test_make_icon_png_to_ico():
+    import importlib.util
+    import struct
+
+    script = config.BASE_DIR / "deploy" / "windows" / "make_icon.py"
+    spec = importlib.util.spec_from_file_location("make_icon", script)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Minimal valid PNG header + IHDR (32x32)
+    fake_png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 32, 32) + b"\x00" * 16
+    tmp_dir = Path(tempfile.mkdtemp())
+    src = tmp_dir / "icon.png"
+    dst = tmp_dir / "icon.ico"
+    src.write_bytes(fake_png)
+    mod.png_to_ico(src, dst)
+
+    raw = dst.read_bytes()
+    assert struct.unpack("<HHH", raw[:6]) == (0, 1, 1)
+    w, h, _c, _r, planes, bpp, size, offset = struct.unpack("<BBBBHHII", raw[6:22])
+    assert (w, h, planes, bpp, size, offset) == (32, 32, 1, 32, len(fake_png), 22)
+    assert raw[offset:] == fake_png
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

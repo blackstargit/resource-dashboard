@@ -10,6 +10,7 @@ in `config.env`.
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -104,15 +105,50 @@ def has_seeded_user() -> bool:
         return False
 
 
-def run_seed_cli(port: int | None = None) -> int:
+def _read_seed_file(seed_file: Path) -> tuple[str | None, str | None, int | None]:
+    """Read temporary installer seed JSON and best-effort remove it immediately."""
+    try:
+        raw = json.loads(seed_file.read_text(encoding="utf-8"))
+    finally:
+        try:
+            seed_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if not isinstance(raw, dict):
+        raise ValueError("Seed file must contain a JSON object.")
+    username = str(raw.get("username", "")).strip() or None
+    password = str(raw.get("password", "")) or None
+    raw_port = raw.get("port")
+    port = int(raw_port) if raw_port is not None and str(raw_port).strip() != "" else None
+    return username, password, port
+
+
+def run_seed_cli(port: int | None = None, seed_file: Path | None = None) -> int:
     """
-    Seed the desktop install from ADMIN_USERNAME/ADMIN_PASSWORD env vars and
-    write non-secret desktop defaults into `DATA_DIR/config.env`.
+    Seed the desktop install from ADMIN_USERNAME/ADMIN_PASSWORD env vars (or a
+    short-lived installer JSON `--seed-file`) and write non-secret desktop
+    defaults into `DATA_DIR/config.env`.
 
     If credentials are omitted and a user already exists (e.g. an upgrade that
     only updates port/defaults), the existing user and sessions are preserved.
     """
     setup_logging(log_file=config.LOG_FILE or config.DEFAULT_LOG_FILE)
+
+    username = os.getenv("ADMIN_USERNAME", "").strip() or None
+    password = os.getenv("ADMIN_PASSWORD", "") or None
+
+    if seed_file is not None:
+        try:
+            f_user, f_pass, f_port = _read_seed_file(seed_file)
+            if f_user:
+                username = f_user
+            if f_pass:
+                password = f_pass
+            if port is None and f_port is not None:
+                port = f_port
+        except Exception as exc:
+            logger.error("Failed reading seed file %s: %s", seed_file, exc)
+            return 2
 
     updates: dict[str, str] = {}
     if port is not None:
@@ -128,11 +164,8 @@ def run_seed_cli(port: int | None = None) -> int:
         logger.exception("Failed writing config.env: %s", exc)
         return 1
 
-    username = os.getenv("ADMIN_USERNAME", "").strip()
-    password = os.getenv("ADMIN_PASSWORD", "")
-
     try:
-        result = auth.seed_admin(username=username or None, password=password or None)
+        result = auth.seed_admin(username=username, password=password)
         logger.info("Seed result: %s", result)
         return 0
     except SystemExit as exc:

@@ -23,9 +23,10 @@ import threading
 import time
 import webbrowser
 
-from app.core.config import BASE_DIR, DEFAULT_LOG_FILE, LOG_FILE, PORT
+from app.core.config import APP_DIR, APP_VERSION, DEFAULT_LOG_FILE, LOG_FILE, PORT
 from app.core.logging import get_log_file, get_logger, setup_logging
 from app.desktop.server import ServerController, dashboard_url
+from app.desktop.startup import is_startup_enabled, set_startup_enabled
 from app.desktop.widgets import DesktopWidget, WidgetManager
 
 logger = get_logger("desktop.tray")
@@ -59,12 +60,17 @@ TPM_RETURNCMD = 0x0100
 
 IDI_APPLICATION = 32512
 ERROR_ALREADY_EXISTS = 183
+SYNCHRONIZE = 0x00100000
+WAIT_OBJECT_0 = 0x00000000
+
+TRAY_WINDOW_CLASS = "ResourceDashboardTrayWindow"
 
 ID_OPEN = 1001
 ID_STATUS = 1002
 ID_RESTART = 1003
 ID_LOG = 1004
 ID_QUIT = 1005
+ID_STARTUP = 1006
 ID_WIDGET_BASE = 2000
 
 LRESULT = ctypes.c_ssize_t
@@ -113,9 +119,19 @@ def _setup_win32_types():
     kernel32.CreateMutexW.restype = wintypes.HANDLE
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
 
     user32.RegisterClassW.argtypes = [ctypes.POINTER(_WNDCLASSW)]
     user32.RegisterClassW.restype = wintypes.ATOM
+    user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    user32.UnregisterClassW.restype = wintypes.BOOL
+    user32.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowExW.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
     user32.RegisterWindowMessageW.restype = wintypes.UINT
     user32.CreateWindowExW.argtypes = [
@@ -173,8 +189,8 @@ def _setup_win32_types():
 def load_tray_icon(user32) -> tuple[int, bool]:
     """Load tray HICON from frontend favicon.png, falling back to default app icon."""
     candidates = [
-        BASE_DIR / "frontend" / "dist" / "favicon.png",
-        BASE_DIR / "frontend" / "public" / "favicon.png",
+        APP_DIR / "frontend" / "dist" / "favicon.png",
+        APP_DIR / "frontend" / "public" / "favicon.png",
     ]
     for path in candidates:
         if path.is_file():
@@ -188,6 +204,63 @@ def load_tray_icon(user32) -> tuple[int, bool]:
             except OSError:
                 pass
     return user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION)), False
+
+
+def quit_running_tray(timeout: float = 8.0) -> bool:
+    """
+    Ask any running Resource Dashboard tray window to exit cleanly via WM_CLOSE
+    and wait up to `timeout` seconds for the owning process(es) to terminate.
+
+    Returns True when no running tray instance remains, False if any timed out.
+    """
+    if os.name != "nt":
+        return True
+
+    user32, _shell32, kernel32 = _setup_win32_types()
+    hwnds: list[int] = []
+    after = None
+    while True:
+        hwnd = user32.FindWindowExW(None, after, TRAY_WINDOW_CLASS, None)
+        if not hwnd:
+            break
+        hwnds.append(hwnd)
+        after = hwnd
+
+    if not hwnds:
+        return True
+
+    handles: list[int] = []
+    seen_pids: set[int] = set()
+    for hwnd in hwnds:
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value and pid.value != os.getpid() and pid.value not in seen_pids:
+            seen_pids.add(pid.value)
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid.value)
+            if handle:
+                handles.append(handle)
+        user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+
+    deadline = time.monotonic() + max(0.5, timeout)
+    all_exited = True
+    try:
+        for handle in handles:
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            res = kernel32.WaitForSingleObject(handle, remaining_ms)
+            if res != WAIT_OBJECT_0:
+                all_exited = False
+    finally:
+        for handle in handles:
+            kernel32.CloseHandle(handle)
+
+    if not handles:
+        while time.monotonic() < deadline:
+            if not user32.FindWindowExW(None, None, TRAY_WINDOW_CLASS, None):
+                return True
+            time.sleep(0.1)
+        return not bool(user32.FindWindowExW(None, None, TRAY_WINDOW_CLASS, None))
+
+    return all_exited
 
 
 def run_tray(
@@ -247,10 +320,16 @@ def run_tray(
         if not menu:
             return
         registered_widgets = widget_manager.widgets()
+        startup_checked = is_startup_enabled()
         try:
             user32.AppendMenuW(menu, MF_STRING, ID_OPEN, "Open Dashboard")
             user32.SetMenuDefaultItem(menu, ID_OPEN, False)
-            user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_STATUS, controller.status_text)
+            user32.AppendMenuW(
+                menu,
+                MF_STRING | MF_GRAYED,
+                ID_STATUS,
+                f"{controller.status_text}  (v{APP_VERSION})",
+            )
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             if registered_widgets:
                 for idx, widget in enumerate(registered_widgets):
@@ -264,6 +343,8 @@ def run_tray(
                     flags = MF_STRING | (MF_CHECKED if checked else 0)
                     user32.AppendMenuW(menu, flags, ID_WIDGET_BASE + idx, widget.label)
                 user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            startup_flags = MF_STRING | (MF_CHECKED if startup_checked else 0)
+            user32.AppendMenuW(menu, startup_flags, ID_STARTUP, "Start with Windows")
             user32.AppendMenuW(menu, MF_STRING, ID_RESTART, "Restart Server")
             log_path = get_log_file()
             log_flags = MF_STRING if (log_path and Path(log_path).is_file()) else (MF_STRING | MF_GRAYED)
@@ -289,6 +370,12 @@ def run_tray(
 
         if cmd == ID_OPEN:
             webbrowser.open(dashboard_url())
+        elif cmd == ID_STARTUP:
+            threading.Thread(
+                target=set_startup_enabled,
+                args=(not startup_checked,),
+                daemon=True,
+            ).start()
         elif cmd == ID_RESTART:
             threading.Thread(target=controller.restart, daemon=True).start()
         elif cmd == ID_LOG:
@@ -327,7 +414,7 @@ def run_tray(
 
     wnd_proc_cb = WNDPROC(_wnd_proc)
     hinst = kernel32.GetModuleHandleW(None)
-    cls_name = f"ResourceDashboardTray_{os.getpid()}"
+    cls_name = TRAY_WINDOW_CLASS
     wc = _WNDCLASSW()
     wc.lpfnWndProc = wnd_proc_cb
     wc.hInstance = hinst
@@ -368,6 +455,7 @@ def run_tray(
     finally:
         widget_manager.detach_hub()
         controller.stop()
+        user32.UnregisterClassW(cls_name, hinst)
         if owns_icon and hicon:
             user32.DestroyIcon(hicon)
         if mutex:

@@ -4,23 +4,87 @@ app/core/config.py
 Central configuration — environment variables, path constants.
 """
 from dataclasses import dataclass
+from importlib import metadata as importlib_metadata
 import os
 from pathlib import Path
+import sys
+import tomllib
 from dotenv import load_dotenv
 
-# ── Paths ─────────────────────────────────────────────────────────────────────
-# Two levels up from app/core/ → project root
-BASE_DIR: Path = Path(__file__).resolve().parent.parent.parent
-FRONTEND_DIST: Path = BASE_DIR / "frontend" / "dist"
-
-# Load .env from project root so Windows Services / Task Scheduler (whose CWD is
-# often C:\Windows\System32) still find it. Existing env vars take precedence.
-load_dotenv(BASE_DIR / ".env")
+# ── Paths & Runtime Mode ──────────────────────────────────────────────────────
+IS_FROZEN: bool = bool(getattr(sys, "frozen", False)) or "__compiled__" in globals()
 
 
-def _resolve_db_path(raw: str) -> str:
+def _resolve_app_dir(is_frozen: bool = IS_FROZEN) -> Path:
+    """Read-only directory holding bundled assets (e.g. frontend/dist)."""
+    if is_frozen:
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def _resolve_data_dir(
+    is_frozen: bool = IS_FROZEN,
+    app_dir: Path | None = None,
+) -> Path:
+    """Writable directory holding config, SQLite DB, and rotating logs."""
+    override = os.getenv("RESOURCE_DASHBOARD_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    if is_frozen:
+        if os.name == "nt":
+            local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+            base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
+            return base / "ResourceDashboard"
+        return Path.home() / ".resource-dashboard"
+    return app_dir if app_dir is not None else _resolve_app_dir(is_frozen=False)
+
+
+def _load_app_version(app_dir: Path) -> str:
+    """Resolve the application version from VERSION file, pyproject.toml, or package metadata."""
+    version_file = app_dir / "VERSION"
+    if version_file.is_file():
+        try:
+            text = version_file.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        except OSError:
+            pass
+    pyproject = app_dir / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            ver = str(data.get("project", {}).get("version", "")).strip()
+            if ver:
+                return ver
+        except Exception:
+            pass
+    try:
+        return importlib_metadata.version("resource-dashboard")
+    except importlib_metadata.PackageNotFoundError:
+        return "0.1.0"
+
+
+APP_DIR: Path = _resolve_app_dir()
+BASE_DIR: Path = APP_DIR
+DATA_DIR: Path = _resolve_data_dir(app_dir=APP_DIR)
+FRONTEND_DIST: Path = APP_DIR / "frontend" / "dist"
+CONFIG_FILE: Path = (
+    DATA_DIR / "config.env"
+    if (IS_FROZEN or os.getenv("RESOURCE_DASHBOARD_DATA_DIR", "").strip())
+    else (BASE_DIR / ".env")
+)
+APP_VERSION: str = _load_app_version(APP_DIR)
+
+# Load config from DATA_DIR/config.env (frozen) or BASE_DIR/.env (dev) so Windows
+# Task Scheduler (whose CWD is often C:\Windows\System32) still finds it.
+# Existing env vars take precedence.
+load_dotenv(CONFIG_FILE)
+
+
+def _resolve_db_path(raw: str, data_dir: Path | None = None) -> str:
     p = Path(raw)
-    return str(p if p.is_absolute() else (BASE_DIR / p))
+    root = data_dir if data_dir is not None else DATA_DIR
+    return str(p if p.is_absolute() else (root / p))
 
 
 def _default_disk_path() -> str:
@@ -174,8 +238,8 @@ DOCKER_CONTAINERS_DIR: str = os.getenv("DOCKER_CONTAINERS_DIR", "/var/lib/docker
 # Windows process grouping mode: "app" (executable/app name, default) or "user" (user-<username>).
 WINDOWS_PROCESS_GROUPING: str = os.getenv("WINDOWS_PROCESS_GROUPING", "app").strip().lower()
 
-# Optional rotating log file path (relative paths resolve against BASE_DIR).
+# Optional rotating log file path (relative paths resolve against DATA_DIR).
 # When running windowless (e.g. pythonw.exe / Windows Task Scheduler), defaults to data/dashboard.log.
 _raw_log_file: str = os.getenv("LOG_FILE", "").strip()
 LOG_FILE: str = _resolve_db_path(_raw_log_file) if _raw_log_file else ""
-DEFAULT_LOG_FILE: str = str(BASE_DIR / "data" / "dashboard.log")
+DEFAULT_LOG_FILE: str = str(DATA_DIR / "data" / "dashboard.log")

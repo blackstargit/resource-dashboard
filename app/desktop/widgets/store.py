@@ -63,12 +63,67 @@ DEFAULT_WIDGETS: dict[str, dict[str, Any]] = {
             "show_arrows": True,
         },
     },
+    "system_hud": {
+        "widget_id": "system_hud",
+        "kind": "system_hud",
+        "label": "System Overview HUD",
+        "visible": False,
+        "x": -1,
+        "y": -1,
+        "size": "medium",
+        "layout": "card",
+        "bg_color": "#0F172A",
+        "bg_opacity": 84,
+        "text_color": "#F8FAFC",
+        "accent_color": "#38BDF8",
+        "upload_color": "#34D399",
+        "download_color": "#38BDF8",
+        "font_scale": 1.0,
+        "corner_radius": 10,
+        "always_on_top": True,
+        "pin_above_taskbar": False,
+        "locked": False,
+        "click_through": False,
+        "snap_to_edges": True,
+        "refresh_ms": 1000,
+        "options": {
+            "show_cpu": True,
+            "show_ram": True,
+            "show_gpu": True,
+            "show_network": True,
+            "show_disk": True,
+            "show_top_process": True,
+            "show_fps": False,
+            "show_bars": True,
+            "unit": "bytes",
+        },
+    },
 }
 
-# Which TelemetryHub topics each widget kind requires.
+# Static baseline topics per widget kind (kinds with per-row toggles resolve dynamically).
 WIDGET_TOPICS: dict[str, frozenset[str]] = {
     "net_speed": frozenset({"network"}),
 }
+
+
+def topics_for_widget(cfg: dict[str, Any]) -> frozenset[str]:
+    """Return the exact TelemetryHub topic names required by a widget config."""
+    kind = str(cfg.get("kind") or cfg.get("widget_id") or "")
+    if kind == "system_hud":
+        opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
+        topics: set[str] = set()
+        if opts.get("show_cpu", True):
+            topics.add("cpu")
+        if opts.get("show_ram", True):
+            topics.add("ram")
+        if opts.get("show_gpu", True):
+            topics.add("gpus")
+        if opts.get("show_network", True):
+            topics.add("network")
+        if opts.get("show_disk", True):
+            topics.add("disk")
+        return frozenset(topics)
+    return WIDGET_TOPICS.get(kind, frozenset())
 
 
 def default_widgets_file() -> Path:

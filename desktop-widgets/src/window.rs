@@ -26,6 +26,9 @@ pub const CMD_SIZE_MEDIUM: i32 = 3002;
 pub const CMD_SIZE_LARGE: i32 = 3003;
 pub const CMD_LAYOUT_HORIZ: i32 = 3010;
 pub const CMD_LAYOUT_STACKED: i32 = 3011;
+pub const CMD_LAYOUT_COMPACT: i32 = 3012;
+pub const CMD_LAYOUT_CARD: i32 = 3013;
+pub const CMD_LAYOUT_EXPANDED: i32 = 3014;
 pub const CMD_PRESET_TRANSPARENT: i32 = 3020;
 pub const CMD_PRESET_DARK_GLASS: i32 = 3021;
 pub const CMD_PRESET_SOLID_DARK: i32 = 3022;
@@ -296,7 +299,7 @@ pub fn show_widget_context_menu(hwnd: HWND, cfg: &WidgetConfig) -> i32 {
             let _ = AppendMenuW(menu, MF_POPUP, size_menu.0 as usize, w!("Size"));
         }
 
-        // Layout submenu (net_speed)
+        // Layout submenu
         if cfg.kind == "net_speed" {
             if let Ok(layout_menu) = CreatePopupMenu() {
                 let _ = AppendMenuW(
@@ -310,6 +313,28 @@ pub fn show_widget_context_menu(hwnd: HWND, cfg: &WidgetConfig) -> i32 {
                     MF_STRING | if cfg.layout == "stacked" { MF_CHECKED } else { Default::default() },
                     CMD_LAYOUT_STACKED as usize,
                     w!("Stacked (2-Line)"),
+                );
+                let _ = AppendMenuW(menu, MF_POPUP, layout_menu.0 as usize, w!("Layout"));
+            }
+        } else if cfg.kind == "system_hud" {
+            if let Ok(layout_menu) = CreatePopupMenu() {
+                let _ = AppendMenuW(
+                    layout_menu,
+                    MF_STRING | if cfg.layout == "compact" { MF_CHECKED } else { Default::default() },
+                    CMD_LAYOUT_COMPACT as usize,
+                    w!("Compact Strip"),
+                );
+                let _ = AppendMenuW(
+                    layout_menu,
+                    MF_STRING | if cfg.layout == "card" || (cfg.layout != "compact" && cfg.layout != "expanded") { MF_CHECKED } else { Default::default() },
+                    CMD_LAYOUT_CARD as usize,
+                    w!("Vertical Card"),
+                );
+                let _ = AppendMenuW(
+                    layout_menu,
+                    MF_STRING | if cfg.layout == "expanded" { MF_CHECKED } else { Default::default() },
+                    CMD_LAYOUT_EXPANDED as usize,
+                    w!("Expanded Panel"),
                 );
                 let _ = AppendMenuW(menu, MF_POPUP, layout_menu.0 as usize, w!("Layout"));
             }

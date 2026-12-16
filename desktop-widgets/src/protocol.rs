@@ -142,19 +142,117 @@ pub struct NetworkTelemetry {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
+pub struct CpuTelemetry {
+    #[serde(default)]
+    pub percent: f64,
+    #[serde(default)]
+    pub count: Option<u32>,
+    #[serde(default)]
+    pub freq_mhz: Option<f64>,
+    #[serde(default)]
+    pub temp_celsius: Option<f64>,
+    #[serde(default)]
+    pub per_core_percent: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
+pub struct RamTelemetry {
+    #[serde(default)]
+    pub total_gb: f64,
+    #[serde(default)]
+    pub used_gb: f64,
+    #[serde(default)]
+    pub percent: f64,
+    #[serde(default)]
+    pub swap_used_gb: f64,
+    #[serde(default)]
+    pub swap_total_gb: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
+pub struct GpuTelemetry {
+    #[serde(default)]
+    pub gpu_id: u32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub load_percent: Option<f64>,
+    #[serde(default)]
+    pub memory_used_gb: Option<f64>,
+    #[serde(default)]
+    pub memory_total_gb: Option<f64>,
+    #[serde(default)]
+    pub memory_percent: Option<f64>,
+    #[serde(default)]
+    pub temp_celsius: Option<f64>,
+    #[serde(default)]
+    pub power_w: Option<f64>,
+    #[serde(default)]
+    pub power_limit_w: Option<f64>,
+    #[serde(default)]
+    pub clock_sm_mhz: Option<u32>,
+    #[serde(default)]
+    pub clock_mem_mhz: Option<u32>,
+    #[serde(default)]
+    pub fan_percent: Option<u32>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
+pub struct DiskTelemetry {
+    #[serde(default)]
+    pub total_gb: f64,
+    #[serde(default)]
+    pub used_gb: f64,
+    #[serde(default)]
+    pub free_gb: f64,
+    #[serde(default)]
+    pub percent: f64,
+    #[serde(default)]
+    pub read_mb: Option<f64>,
+    #[serde(default)]
+    pub write_mb: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
+pub struct ProcessEntry {
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub cpu_percent: f64,
+    #[serde(default)]
+    pub memory_mb: f64,
+    #[serde(default)]
+    pub gpu_memory_mb: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
 pub struct TelemetrySnapshot {
     #[serde(default)]
     pub ts: f64,
     #[serde(default)]
     pub network: Option<NetworkTelemetry>,
     #[serde(default)]
-    pub cpu: Option<serde_json::Value>,
+    pub cpu: Option<CpuTelemetry>,
     #[serde(default)]
-    pub ram: Option<serde_json::Value>,
+    pub ram: Option<RamTelemetry>,
     #[serde(default)]
-    pub gpus: Option<Vec<serde_json::Value>>,
+    pub gpus: Option<Vec<GpuTelemetry>>,
     #[serde(default)]
-    pub disk: Option<serde_json::Value>,
+    pub disk: Option<DiskTelemetry>,
+    #[serde(default)]
+    pub top_processes: Option<Vec<ProcessEntry>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -171,13 +269,15 @@ pub enum InboundMessage {
         #[serde(default)]
         network: Option<NetworkTelemetry>,
         #[serde(default)]
-        cpu: Option<serde_json::Value>,
+        cpu: Option<CpuTelemetry>,
         #[serde(default)]
-        ram: Option<serde_json::Value>,
+        ram: Option<RamTelemetry>,
         #[serde(default)]
-        gpus: Option<Vec<serde_json::Value>>,
+        gpus: Option<Vec<GpuTelemetry>>,
         #[serde(default)]
-        disk: Option<serde_json::Value>,
+        disk: Option<DiskTelemetry>,
+        #[serde(default)]
+        top_processes: Option<Vec<ProcessEntry>>,
     },
     Cmd {
         action: String,

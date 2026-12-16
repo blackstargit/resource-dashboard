@@ -25,13 +25,14 @@ import time
 from typing import TYPE_CHECKING, Any, Callable
 
 from app.collectors.network import NetworkSampler, list_network_interfaces
+from app.collectors import processes as processes_collector
 from app.core import config
 from app.core.logging import get_logger
 from app.desktop.widgets.base import DesktopWidget
 from app.desktop.widgets.store import (
     DEFAULT_WIDGETS,
-    WIDGET_TOPICS,
     WidgetConfigStore,
+    topics_for_widget,
 )
 
 if TYPE_CHECKING:
@@ -163,6 +164,9 @@ class RustWidgetHost:
         self._sub_topics: frozenset[str] = frozenset()
         self._sub_interval: float = 1.0
         self._custom_nic_sampler: NetworkSampler | None = None
+        self._want_top_processes: bool = False
+        self._top_procs_cache: list[dict[str, Any]] = []
+        self._top_procs_mono: float = 0.0
 
         self._proc: subprocess.Popen[str] | None = None
         self._job_handle: int | None = None
@@ -254,24 +258,28 @@ class RustWidgetHost:
 
     # ── Internal orchestration ────────────────────────────────────────────────
 
-    def _needed_telemetry(self, state: dict[str, Any]) -> tuple[frozenset[str], float, str]:
-        """Compute (topics, min_interval_s, net_interface) for currently visible widgets."""
+    def _needed_telemetry(self, state: dict[str, Any]) -> tuple[frozenset[str], float, str, bool]:
+        """Compute (topics, min_interval_s, net_interface, want_top_processes) for visible widgets."""
         topics: set[str] = set()
         min_ms: int | None = None
         net_iface = "auto"
+        want_procs = False
 
         for wid, cfg in state.get("widgets", {}).items():
             if not cfg.get("visible"):
                 continue
             kind = cfg.get("kind", wid)
-            topics.update(WIDGET_TOPICS.get(kind, frozenset()))
+            topics.update(topics_for_widget(cfg))
             ms = int(cfg.get("refresh_ms", 1000))
             min_ms = ms if min_ms is None else min(min_ms, ms)
+            opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
             if kind == "net_speed":
-                net_iface = str(cfg.get("options", {}).get("interface", "auto"))
+                net_iface = str(opts.get("interface", "auto"))
+            if kind == "system_hud" and opts.get("show_top_process", False):
+                want_procs = True
 
         interval_s = max(0.25, (min_ms or 1000) / 1000.0)
-        return frozenset(topics), interval_s, net_iface
+        return frozenset(topics), interval_s, net_iface, want_procs
 
     def _reconcile_unlocked(self) -> None:
         """Align child process and TelemetryHub subscription with current widget state."""
@@ -292,7 +300,11 @@ class RustWidgetHost:
             self._unsubscribe_unlocked()
             return
 
-        topics, interval_s, net_iface = self._needed_telemetry(state)
+        topics, interval_s, net_iface, want_procs = self._needed_telemetry(state)
+        self._want_top_processes = want_procs
+        if not want_procs:
+            self._top_procs_cache = []
+            self._top_procs_mono = 0.0
         if net_iface != "auto":
             if self._custom_nic_sampler is None:
                 self._custom_nic_sampler = NetworkSampler(interface=net_iface)
@@ -309,13 +321,14 @@ class RustWidgetHost:
         )
         if needs_resub:
             self._unsubscribe_unlocked()
-            if topics:
+            if topics or want_procs:
+                effective_topics = topics if topics else frozenset({"cpu"})
                 self._sub_topics = topics
                 self._sub_interval = interval_s
                 self._sub = self._hub.subscribe(
                     interval=interval_s,
                     callback=self._on_telemetry_snapshot,
-                    topics=topics,
+                    topics=effective_topics,
                 )
 
     def _unsubscribe_unlocked(self) -> None:
@@ -447,6 +460,9 @@ class RustWidgetHost:
         with self._lock:
             proc = self._proc
             custom_sampler = self._custom_nic_sampler
+            want_procs = self._want_top_processes
+            last_procs_mono = self._top_procs_mono
+            cached_procs = self._top_procs_cache
         if proc is None or proc.poll() is not None:
             return
 
@@ -460,6 +476,30 @@ class RustWidgetHost:
 
         if custom_sampler is not None and "network" in payload:
             payload["network"] = custom_sampler.sample()
+
+        if want_procs:
+            now_mono = time.monotonic()
+            if (now_mono - last_procs_mono) >= 2.0 or not cached_procs:
+                try:
+                    top = processes_collector.get_top_processes(limit=3, sort_by="cpu")
+                    rows = [
+                        {
+                            "pid": int(p.get("pid", 0)),
+                            "name": str(p.get("name", "")),
+                            "group": str(p.get("group") or p.get("name") or ""),
+                            "cpu_percent": float(p.get("cpu_percent") or 0.0),
+                            "memory_mb": float(p.get("memory_mb") or 0.0),
+                            "gpu_memory_mb": p.get("gpu_memory_mb"),
+                        }
+                        for p in (top.get("processes") or [])[:3]
+                    ]
+                    with self._lock:
+                        self._top_procs_cache = rows
+                        self._top_procs_mono = now_mono
+                    cached_procs = rows
+                except Exception as exc:
+                    logger.debug("Widget top-process sample failed: %s", exc)
+            payload["top_processes"] = cached_procs
 
         self._send_to_proc(proc, payload)
 

@@ -755,6 +755,59 @@ def test_widget_config_store_and_host_lifecycle():
             hub.stop()
 
 
+def test_system_hud_dynamic_topics_and_live_ipc():
+    from app.collectors.registry import CollectorRegistry, CollectorSpec
+    from app.core.telemetry import TelemetryHub
+    from app.desktop.widgets import RustWidgetHost, WidgetConfigStore, find_widgets_executable
+    from app.desktop.widgets.store import topics_for_widget
+
+    tmp_dir = Path(tempfile.mkdtemp())
+    store = WidgetConfigStore(path=tmp_dir / "widgets.json")
+    hud = store.get_widget("system_hud")
+    assert hud is not None and hud["layout"] == "card"
+    assert topics_for_widget(hud) == frozenset({"cpu", "ram", "gpus", "network", "disk"})
+
+    # Disabling GPU and Disk must exclude them from TelemetryHub topics.
+    opts = dict(hud["options"])
+    opts["show_gpu"] = False
+    opts["show_disk"] = False
+    hud_trimmed = store.update_widget("system_hud", options=opts, layout="expanded")
+    assert topics_for_widget(hud_trimmed) == frozenset({"cpu", "ram", "network"})
+    assert hud_trimmed["layout"] == "expanded"
+
+    exe = find_widgets_executable()
+    if os.name == "nt" and exe is not None:
+        reg = CollectorRegistry()
+        reg.register(CollectorSpec(name="cpu", collect=lambda: {"percent": 31.5, "count": 16, "freq_mhz": 3800.0}, available=lambda: True))
+        reg.register(CollectorSpec(name="ram", collect=lambda: {"used_gb": 14.2, "total_gb": 32.0, "percent": 44.4, "swap_used_gb": 0.0, "swap_total_gb": 4.0}, available=lambda: True))
+        reg.register(CollectorSpec(name="gpus", collect=lambda: [
+            {"gpu_id": 0, "name": "NVIDIA GeForce RTX 4070", "load_percent": 42.0, "memory_used_gb": 3.5, "memory_total_gb": 12.0, "temp_celsius": 60.0, "power_w": 110.0, "power_limit_w": 200.0, "clock_sm_mhz": 2400, "fan_percent": 40},
+            {"gpu_id": 1, "name": "Intel UHD Graphics", "load_percent": None, "memory_used_gb": None, "memory_total_gb": 2.0, "temp_celsius": None},
+        ], available=lambda: True))
+        reg.register(CollectorSpec(name="network", collect=lambda: {"rx_bytes_s": 500_000, "tx_bytes_s": 80_000, "rx_total_gb": 1.2, "tx_total_gb": 0.3}, available=lambda: True))
+        reg.register(CollectorSpec(name="disk", collect=lambda: {"used_gb": 400.0, "total_gb": 1000.0, "free_gb": 600.0, "percent": 40.0}, available=lambda: True))
+
+        # Re-enable all modules for live multi-GPU render check
+        full_opts = dict(hud["options"])
+        full_opts["show_gpu"] = True
+        full_opts["show_disk"] = True
+        store.update_widget("system_hud", options=full_opts, layout="card")
+
+        hub = TelemetryHub(registry=reg, node_id="hud-test")
+        host = RustWidgetHost(store=store, exe_path=exe)
+        try:
+            host.attach_hub(hub)
+            host.set_widget_visible("system_hud", True)
+            assert host._proc is not None and host._proc.poll() is None
+            time.sleep(0.5)
+            assert host._proc is not None and host._proc.poll() is None
+            host.set_widget_visible("system_hud", False)
+            assert host._proc is None
+        finally:
+            host.detach_hub()
+            hub.stop()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

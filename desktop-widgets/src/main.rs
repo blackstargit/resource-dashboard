@@ -80,7 +80,7 @@ impl AppState {
             return;
         }
 
-        let (w, h) = widgets::widget_dimensions(&cfg);
+        let (w, h) = widgets::widget_dimensions(&cfg, &self.telemetry);
         let (x, y) = if cfg.x < 0 && cfg.y < 0 {
             window::default_position(w, h)
         } else {
@@ -123,11 +123,28 @@ impl AppState {
         self.paint_widget(wid);
     }
 
-    fn paint_all_visible(&self) {
-        for (wid, cfg) in &self.state.widgets {
-            if cfg.visible {
-                self.paint_widget(wid);
+    fn paint_all_visible(&mut self) {
+        let visible_ids: Vec<String> = self
+            .state
+            .widgets
+            .iter()
+            .filter(|(_, c)| c.visible)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for wid in visible_ids {
+            if let Some(cfg) = self.state.widgets.get(&wid) {
+                let (w, h) = widgets::widget_dimensions(cfg, &self.telemetry);
+                if let Some(win) = self.windows.get_mut(&wid) {
+                    if win.width != w || win.height != h {
+                        win.width = w;
+                        win.height = h;
+                        let (nx, ny) = window::clamp_to_monitor(win.x, win.y, w, h, false);
+                        win.x = nx;
+                        win.y = ny;
+                    }
+                }
             }
+            self.paint_widget(&wid);
         }
     }
 
@@ -209,6 +226,7 @@ impl AppState {
                 ram,
                 gpus,
                 disk,
+                top_processes,
             } => {
                 self.telemetry.ts = ts;
                 if network.is_some() {
@@ -225,6 +243,9 @@ impl AppState {
                 }
                 if disk.is_some() {
                     self.telemetry.disk = disk;
+                }
+                if top_processes.is_some() {
+                    self.telemetry.top_processes = top_processes;
                 }
                 self.paint_all_visible();
             }
@@ -433,6 +454,9 @@ fn apply_context_menu_cmd(wid: &str, cmd: i32) {
                     window::CMD_SIZE_LARGE => cfg.size = "large".to_string(),
                     window::CMD_LAYOUT_HORIZ => cfg.layout = "horizontal".to_string(),
                     window::CMD_LAYOUT_STACKED => cfg.layout = "stacked".to_string(),
+                    window::CMD_LAYOUT_COMPACT => cfg.layout = "compact".to_string(),
+                    window::CMD_LAYOUT_CARD => cfg.layout = "card".to_string(),
+                    window::CMD_LAYOUT_EXPANDED => cfg.layout = "expanded".to_string(),
                     window::CMD_PRESET_TRANSPARENT => {
                         settings_ui::apply_style_preset(cfg, settings_ui::ID_BTN_PRESET_TRANS);
                     }
@@ -530,7 +554,13 @@ unsafe extern "system" fn settings_wnd_proc(
                     let cur = match ctrl_id {
                         settings_ui::ID_BTN_BG_COLOR => cfg.bg_color.clone(),
                         settings_ui::ID_BTN_TEXT_COLOR => cfg.text_color.clone(),
-                        settings_ui::ID_BTN_DOWN_COLOR => cfg.download_color.clone(),
+                        settings_ui::ID_BTN_DOWN_COLOR => {
+                            if cfg.kind == "system_hud" {
+                                cfg.accent_color.clone()
+                            } else {
+                                cfg.download_color.clone()
+                            }
+                        }
                         _ => cfg.upload_color.clone(),
                     };
                     Some((wid, cur, sw.custom_colors))
@@ -548,7 +578,11 @@ unsafe extern "system" fn settings_wnd_proc(
                                         settings_ui::ID_BTN_BG_COLOR => cfg.bg_color = picked,
                                         settings_ui::ID_BTN_TEXT_COLOR => cfg.text_color = picked,
                                         settings_ui::ID_BTN_DOWN_COLOR => {
-                                            cfg.download_color = picked
+                                            if cfg.kind == "system_hud" {
+                                                cfg.accent_color = picked;
+                                            } else {
+                                                cfg.download_color = picked;
+                                            }
                                         }
                                         _ => cfg.upload_color = picked,
                                     }
@@ -636,12 +670,22 @@ unsafe extern "system" fn settings_wnd_proc(
                         }
                         settings_ui::ID_CMB_LAYOUT if notify == CBN_SELCHANGE => {
                             if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.layout = if settings_ui::read_combo(hwnd, ctrl_id) == 1 {
-                                    "stacked"
+                                let idx = settings_ui::read_combo(hwnd, ctrl_id);
+                                if cfg.kind == "system_hud" {
+                                    cfg.layout = match idx {
+                                        0 => "compact",
+                                        2 => "expanded",
+                                        _ => "card",
+                                    }
+                                    .to_string();
                                 } else {
-                                    "horizontal"
+                                    cfg.layout = if idx == 1 {
+                                        "stacked"
+                                    } else {
+                                        "horizontal"
+                                    }
+                                    .to_string();
                                 }
-                                .to_string();
                                 changed = true;
                             }
                         }
@@ -724,6 +768,48 @@ unsafe extern "system" fn settings_wnd_proc(
                                 .unwrap_or_else(|| "auto".to_string());
                             if let Some(cfg) = app.state.widgets.get_mut(&wid) {
                                 cfg.set_opt("interface", serde_json::json!(nic));
+                                changed = true;
+                            }
+                        }
+                        settings_ui::ID_CHK_HUD_CPU => {
+                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
+                                cfg.set_opt("show_cpu", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
+                                changed = true;
+                            }
+                        }
+                        settings_ui::ID_CHK_HUD_RAM => {
+                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
+                                cfg.set_opt("show_ram", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
+                                changed = true;
+                            }
+                        }
+                        settings_ui::ID_CHK_HUD_GPU => {
+                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
+                                cfg.set_opt("show_gpu", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
+                                changed = true;
+                            }
+                        }
+                        settings_ui::ID_CHK_HUD_NET => {
+                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
+                                cfg.set_opt("show_network", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
+                                changed = true;
+                            }
+                        }
+                        settings_ui::ID_CHK_HUD_DISK => {
+                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
+                                cfg.set_opt("show_disk", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
+                                changed = true;
+                            }
+                        }
+                        settings_ui::ID_CHK_HUD_TOP => {
+                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
+                                cfg.set_opt("show_top_process", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
+                                changed = true;
+                            }
+                        }
+                        settings_ui::ID_CHK_HUD_BARS => {
+                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
+                                cfg.set_opt("show_bars", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
                                 changed = true;
                             }
                         }

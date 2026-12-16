@@ -56,6 +56,17 @@ pub const ID_CHK_SNAP: i32 = 4044;
 pub const ID_CMB_NET_UNIT: i32 = 4050;
 pub const ID_CMB_NET_NIC: i32 = 4051;
 pub const ID_CHK_NET_ARROWS: i32 = 4052;
+pub const ID_GRP_NET_OPTS: i32 = 4053;
+pub const ID_LBL_NET_UNIT: i32 = 4054;
+pub const ID_LBL_NET_NIC: i32 = 4055;
+pub const ID_GRP_HUD_OPTS: i32 = 4060;
+pub const ID_CHK_HUD_CPU: i32 = 4061;
+pub const ID_CHK_HUD_RAM: i32 = 4062;
+pub const ID_CHK_HUD_GPU: i32 = 4063;
+pub const ID_CHK_HUD_NET: i32 = 4064;
+pub const ID_CHK_HUD_DISK: i32 = 4065;
+pub const ID_CHK_HUD_TOP: i32 = 4066;
+pub const ID_CHK_HUD_BARS: i32 = 4067;
 pub const ID_BTN_CLOSE: i32 = 4099;
 
 const BST_UNCHECKED: usize = 0;
@@ -391,8 +402,8 @@ pub fn create_settings_window() -> Result<SettingsWindow> {
         let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Snap to Screen Edges", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 12, 364, 190, 20, ID_CHK_SNAP)?;
 
         // ── Network Widget Options group ──
-        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Network Options", BS_GROUPBOX as u32, 0, rx, 396, rw, 84, 0)?;
-        let _ = create_ctrl(hwnd, hinst, font, w!("STATIC"), "Unit:", 0, 0, rx + 12, 418, 42, 20, 0)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Network Options", BS_GROUPBOX as u32, 0, rx, 396, rw, 84, ID_GRP_NET_OPTS)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("STATIC"), "Unit:", 0, 0, rx + 12, 418, 42, 20, ID_LBL_NET_UNIT)?;
         let cmb_unit = create_ctrl(hwnd, hinst, font, w!("COMBOBOX"), "", (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0, 0, rx + 56, 414, 150, 100, ID_CMB_NET_UNIT)?;
         for item in ["Bytes (KB/s, MB/s)", "Bits (Kbps, Mbps)"] {
             let w_item = to_wide(item);
@@ -400,8 +411,18 @@ pub fn create_settings_window() -> Result<SettingsWindow> {
         }
         let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Show ▲ / ▼ arrows", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 220, 416, 154, 20, ID_CHK_NET_ARROWS)?;
 
-        let _ = create_ctrl(hwnd, hinst, font, w!("STATIC"), "Adapter:", 0, 0, rx + 12, 448, 56, 20, 0)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("STATIC"), "Adapter:", 0, 0, rx + 12, 448, 56, 20, ID_LBL_NET_NIC)?;
         let _ = create_ctrl(hwnd, hinst, font, w!("COMBOBOX"), "", (CBS_DROPDOWNLIST as u32) | WS_VSCROLL.0 | WS_TABSTOP.0, 0, rx + 72, 444, 300, 160, ID_CMB_NET_NIC)?;
+
+        // ── System HUD Modules group (shown when system_hud is selected) ──
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "HUD Modules & Bars", BS_GROUPBOX as u32, 0, rx, 396, rw, 84, ID_GRP_HUD_OPTS)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "CPU", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 12, 418, 80, 20, ID_CHK_HUD_CPU)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "RAM", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 96, 418, 80, 20, ID_CHK_HUD_RAM)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Multi-GPU", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 180, 418, 96, 20, ID_CHK_HUD_GPU)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Network", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 282, 418, 90, 20, ID_CHK_HUD_NET)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Disk", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 12, 446, 80, 20, ID_CHK_HUD_DISK)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Top Process", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 96, 446, 110, 20, ID_CHK_HUD_TOP)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Show Bars", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 216, 446, 110, 20, ID_CHK_HUD_BARS)?;
 
         // Close button
         let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Close", (BS_PUSHBUTTON as u32) | WS_TABSTOP.0, 0, rx + rw - 92, 486, 92, 28, ID_BTN_CLOSE)?;
@@ -491,11 +512,30 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
                     _ => 0,
                 },
             );
-            set_combo(
-                sw.hwnd,
-                ID_CMB_LAYOUT,
-                if cfg.layout == "stacked" { 1 } else { 0 },
-            );
+
+            // Populate context-specific Layout options
+            if let Ok(cmb_layout) = GetDlgItem(sw.hwnd, ID_CMB_LAYOUT) {
+                SendMessageW(cmb_layout, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
+                if cfg.kind == "system_hud" {
+                    for item in ["Compact Strip", "Vertical Card", "Expanded Panel"] {
+                        let w_item = to_wide(item);
+                        SendMessageW(cmb_layout, CB_ADDSTRING, WPARAM(0), LPARAM(w_item.as_ptr() as isize));
+                    }
+                    let l_idx = match cfg.layout.as_str() {
+                        "compact" => 0,
+                        "expanded" => 2,
+                        _ => 1,
+                    };
+                    SendMessageW(cmb_layout, CB_SETCURSEL, WPARAM(l_idx), LPARAM(0));
+                } else {
+                    for item in ["Horizontal", "Stacked"] {
+                        let w_item = to_wide(item);
+                        SendMessageW(cmb_layout, CB_ADDSTRING, WPARAM(0), LPARAM(w_item.as_ptr() as isize));
+                    }
+                    let l_idx = if cfg.layout == "stacked" { 1 } else { 0 };
+                    SendMessageW(cmb_layout, CB_SETCURSEL, WPARAM(l_idx), LPARAM(0));
+                }
+            }
             set_combo(
                 sw.hwnd,
                 ID_CMB_REFRESH,
@@ -524,8 +564,13 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
             );
             set_text(sw.hwnd, ID_BTN_BG_COLOR, &format!("Background ({})", cfg.bg_color));
             set_text(sw.hwnd, ID_BTN_TEXT_COLOR, &format!("Text ({})", cfg.text_color));
-            set_text(sw.hwnd, ID_BTN_DOWN_COLOR, &format!("Download ({})", cfg.download_color));
-            set_text(sw.hwnd, ID_BTN_UP_COLOR, &format!("Upload ({})", cfg.upload_color));
+            if cfg.kind == "system_hud" {
+                set_text(sw.hwnd, ID_BTN_DOWN_COLOR, &format!("Accent ({})", cfg.accent_color));
+                set_text(sw.hwnd, ID_BTN_UP_COLOR, &format!("Secondary ({})", cfg.upload_color));
+            } else {
+                set_text(sw.hwnd, ID_BTN_DOWN_COLOR, &format!("Download ({})", cfg.download_color));
+                set_text(sw.hwnd, ID_BTN_UP_COLOR, &format!("Upload ({})", cfg.upload_color));
+            }
 
             let font_pct = (cfg.font_scale * 100.0).round() as i32;
             set_slider(sw.hwnd, ID_SLD_FONT, font_pct);
@@ -540,17 +585,51 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
             set_check(sw.hwnd, ID_CHK_CLICK_THROUGH, cfg.click_through);
             set_check(sw.hwnd, ID_CHK_SNAP, cfg.snap_to_edges);
 
-            let unit = cfg.opt_str("unit", "bytes");
-            set_combo(sw.hwnd, ID_CMB_NET_UNIT, if unit == "bits" { 1 } else { 0 });
-            set_check(sw.hwnd, ID_CHK_NET_ARROWS, cfg.opt_bool("show_arrows", true));
+            let is_hud = cfg.kind == "system_hud";
+            for id in [
+                ID_GRP_NET_OPTS,
+                ID_LBL_NET_UNIT,
+                ID_CMB_NET_UNIT,
+                ID_CHK_NET_ARROWS,
+                ID_LBL_NET_NIC,
+                ID_CMB_NET_NIC,
+            ] {
+                set_ctrl_visible(sw.hwnd, id, !is_hud);
+            }
+            for id in [
+                ID_GRP_HUD_OPTS,
+                ID_CHK_HUD_CPU,
+                ID_CHK_HUD_RAM,
+                ID_CHK_HUD_GPU,
+                ID_CHK_HUD_NET,
+                ID_CHK_HUD_DISK,
+                ID_CHK_HUD_TOP,
+                ID_CHK_HUD_BARS,
+            ] {
+                set_ctrl_visible(sw.hwnd, id, is_hud);
+            }
 
-            let cur_nic = cfg.opt_str("interface", "auto");
-            let nic_idx = sw
-                .nic_values
-                .iter()
-                .position(|n| n.eq_ignore_ascii_case(&cur_nic))
-                .unwrap_or(0);
-            set_combo(sw.hwnd, ID_CMB_NET_NIC, nic_idx);
+            if is_hud {
+                set_check(sw.hwnd, ID_CHK_HUD_CPU, cfg.opt_bool("show_cpu", true));
+                set_check(sw.hwnd, ID_CHK_HUD_RAM, cfg.opt_bool("show_ram", true));
+                set_check(sw.hwnd, ID_CHK_HUD_GPU, cfg.opt_bool("show_gpu", true));
+                set_check(sw.hwnd, ID_CHK_HUD_NET, cfg.opt_bool("show_network", true));
+                set_check(sw.hwnd, ID_CHK_HUD_DISK, cfg.opt_bool("show_disk", true));
+                set_check(sw.hwnd, ID_CHK_HUD_TOP, cfg.opt_bool("show_top_process", true));
+                set_check(sw.hwnd, ID_CHK_HUD_BARS, cfg.opt_bool("show_bars", true));
+            } else {
+                let unit = cfg.opt_str("unit", "bytes");
+                set_combo(sw.hwnd, ID_CMB_NET_UNIT, if unit == "bits" { 1 } else { 0 });
+                set_check(sw.hwnd, ID_CHK_NET_ARROWS, cfg.opt_bool("show_arrows", true));
+
+                let cur_nic = cfg.opt_str("interface", "auto");
+                let nic_idx = sw
+                    .nic_values
+                    .iter()
+                    .position(|n| n.eq_ignore_ascii_case(&cur_nic))
+                    .unwrap_or(0);
+                set_combo(sw.hwnd, ID_CMB_NET_NIC, nic_idx);
+            }
         }
     }
     sw.populating = false;
@@ -670,6 +749,12 @@ unsafe fn set_text(parent: HWND, id: i32, text: &str) {
     if let Ok(ctrl) = GetDlgItem(parent, id) {
         let w = to_wide(text);
         let _ = SetWindowTextW(ctrl, PCWSTR(w.as_ptr()));
+    }
+}
+
+unsafe fn set_ctrl_visible(parent: HWND, id: i32, visible: bool) {
+    if let Ok(ctrl) = GetDlgItem(parent, id) {
+        let _ = ShowWindow(ctrl, if visible { SW_SHOW } else { SW_HIDE });
     }
 }
 

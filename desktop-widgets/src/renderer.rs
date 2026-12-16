@@ -313,4 +313,96 @@ impl D2DRenderer {
         }
         Ok(())
     }
+
+    /// Draw a sleek rounded progress bar (track + clamped 0..100% fill).
+    pub fn draw_progress_bar(
+        &self,
+        rect: D2D_RECT_F,
+        percent: f64,
+        fill_hex: &str,
+        text_hex: &str,
+        transparent_bg: bool,
+    ) -> Result<()> {
+        let h = (rect.bottom - rect.top).max(2.0);
+        let w = (rect.right - rect.left).max(2.0);
+        let radius = h * 0.5;
+        let clamped = if percent.is_finite() {
+            (percent / 100.0).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+
+        let (tr, tg, tb) = parse_hex_rgb(text_hex, (0.95, 0.96, 0.98));
+        let (fr, fg, fb) = parse_hex_rgb(fill_hex, (0.22, 0.74, 0.97));
+
+        unsafe {
+            let track_alpha = if transparent_bg { 0.30 } else { 0.16 };
+            let track_brush = self.target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: tr,
+                    g: tg,
+                    b: tb,
+                    a: track_alpha,
+                },
+                None,
+            )?;
+            let track_rr = D2D1_ROUNDED_RECT {
+                rect,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.target.FillRoundedRectangle(&track_rr, &track_brush);
+
+            let fill_w = (w * clamped).clamp(0.0, w);
+            if fill_w >= 1.5 {
+                let fill_brush = self.target.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: fr,
+                        g: fg,
+                        b: fb,
+                        a: 0.95,
+                    },
+                    None,
+                )?;
+                let fill_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rect.left,
+                        top: rect.top,
+                        right: rect.left + fill_w.max(h.min(w)),
+                        bottom: rect.bottom,
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                self.target.FillRoundedRectangle(&fill_rr, &fill_brush);
+            }
+        }
+        Ok(())
+    }
+
+    /// Draw a subtle 1 px horizontal divider line.
+    pub fn draw_divider(&self, x0: f32, x1: f32, y: f32, color_hex: &str, alpha: f32) -> Result<()> {
+        let (r, g, b) = parse_hex_rgb(color_hex, (1.0, 1.0, 1.0));
+        unsafe {
+            let brush = self.target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r,
+                    g,
+                    b,
+                    a: alpha.clamp(0.0, 1.0),
+                },
+                None,
+            )?;
+            self.target.FillRectangle(
+                &D2D_RECT_F {
+                    left: x0,
+                    top: y,
+                    right: x1,
+                    bottom: y + 1.0,
+                },
+                &brush,
+            );
+        }
+        Ok(())
+    }
 }

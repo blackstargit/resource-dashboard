@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Build the compiled Windows executable (Nuitka) and production Inno Setup installer.
 
@@ -31,6 +31,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+$global:LASTEXITCODE = 0
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $BuildDir = Join-Path $RepoRoot "build\windows"
@@ -42,9 +43,11 @@ $InstallerIss = Join-Path $PSScriptRoot "installer.iss"
 $MakeIconPy = Join-Path $PSScriptRoot "make_icon.py"
 
 function Assert-LastExitCode([string]$StepName) {
-    if ($LASTEXITCODE -ne 0) {
-        throw "$StepName failed with exit code $LASTEXITCODE."
+    $code = Get-Variable -Name LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -ne $code -and $code -ne 0) {
+        throw "$StepName failed with exit code $code."
     }
+    $global:LASTEXITCODE = 0
 }
 
 function Resolve-AppVersion([string]$Override) {

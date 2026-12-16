@@ -17,7 +17,7 @@
   #define AppVersionNumeric "0.1.0.0"
 #endif
 #ifndef SourceDir
-  #define SourceDir "..\..\build\windows\ResourceDashboard.dist"
+  #define SourceDir "..\..\build\windows\tray.dist"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\..\dist"
@@ -107,14 +107,14 @@ begin
   for I := 1 to Length(S) do
   begin
     Ch := S[I];
-    case Ch of
-      '\': Result := Result + '\\';
-      '"': Result := Result + '\"';
-      #8:  Result := Result + '\b';
-      #9:  Result := Result + '\t';
-      #10: Result := Result + '\n';
-      #12: Result := Result + '\f';
-      #13: Result := Result + '\r';
+    case Ord(Ch) of
+      92: Result := Result + '\\';
+      34: Result := Result + '\"';
+      8:  Result := Result + '\b';
+      9:  Result := Result + '\t';
+      10: Result := Result + '\n';
+      12: Result := Result + '\f';
+      13: Result := Result + '\r';
     else
       Result := Result + Ch;
     end;
@@ -468,7 +468,7 @@ begin
   finally
     if FileExists(SeedFile) then
     begin
-      SaveStringToFile(SeedFile, StringOfChar('0', 64), False);
+      SaveStringToFile(SeedFile, '0000000000000000000000000000000000000000000000000000000000000000', False);
       DeleteFile(SeedFile);
     end;
   end;

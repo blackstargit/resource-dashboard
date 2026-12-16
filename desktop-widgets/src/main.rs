@@ -226,6 +226,7 @@ impl AppState {
                 ram,
                 gpus,
                 disk,
+                disks,
                 top_processes,
             } => {
                 self.telemetry.ts = ts;
@@ -243,6 +244,9 @@ impl AppState {
                 }
                 if disk.is_some() {
                     self.telemetry.disk = disk;
+                }
+                if disks.is_some() {
+                    self.telemetry.disks = disks;
                 }
                 if top_processes.is_some() {
                     self.telemetry.top_processes = top_processes;
@@ -555,10 +559,10 @@ unsafe extern "system" fn settings_wnd_proc(
                         settings_ui::ID_BTN_BG_COLOR => cfg.bg_color.clone(),
                         settings_ui::ID_BTN_TEXT_COLOR => cfg.text_color.clone(),
                         settings_ui::ID_BTN_DOWN_COLOR => {
-                            if cfg.kind == "system_hud" {
-                                cfg.accent_color.clone()
-                            } else {
+                            if cfg.kind == "net_speed" {
                                 cfg.download_color.clone()
+                            } else {
+                                cfg.accent_color.clone()
                             }
                         }
                         _ => cfg.upload_color.clone(),
@@ -578,10 +582,10 @@ unsafe extern "system" fn settings_wnd_proc(
                                         settings_ui::ID_BTN_BG_COLOR => cfg.bg_color = picked,
                                         settings_ui::ID_BTN_TEXT_COLOR => cfg.text_color = picked,
                                         settings_ui::ID_BTN_DOWN_COLOR => {
-                                            if cfg.kind == "system_hud" {
-                                                cfg.accent_color = picked;
-                                            } else {
+                                            if cfg.kind == "net_speed" {
                                                 cfg.download_color = picked;
+                                            } else {
+                                                cfg.accent_color = picked;
                                             }
                                         }
                                         _ => cfg.upload_color = picked,
@@ -671,22 +675,27 @@ unsafe extern "system" fn settings_wnd_proc(
                         settings_ui::ID_CMB_LAYOUT if notify == CBN_SELCHANGE => {
                             if let Some(cfg) = app.state.widgets.get_mut(&wid) {
                                 let idx = settings_ui::read_combo(hwnd, ctrl_id);
-                                if cfg.kind == "system_hud" {
-                                    cfg.layout = match idx {
-                                        0 => "compact",
-                                        2 => "expanded",
-                                        _ => "card",
+                                match cfg.kind.as_str() {
+                                    "system_hud" => {
+                                        cfg.layout = match idx {
+                                            0 => "compact",
+                                            2 => "expanded",
+                                            _ => "card",
+                                        }
+                                        .to_string();
+                                        changed = true;
                                     }
-                                    .to_string();
-                                } else {
-                                    cfg.layout = if idx == 1 {
-                                        "stacked"
-                                    } else {
-                                        "horizontal"
+                                    "net_speed" | "cpu_ram_pill" | "gpu_pill" | "cpu_cores" => {
+                                        cfg.layout = if idx == 1 {
+                                            "stacked"
+                                        } else {
+                                            "horizontal"
+                                        }
+                                        .to_string();
+                                        changed = true;
                                     }
-                                    .to_string();
+                                    _ => {}
                                 }
-                                changed = true;
                             }
                         }
                         settings_ui::ID_CMB_REFRESH if notify == CBN_SELCHANGE => {
@@ -810,6 +819,24 @@ unsafe extern "system" fn settings_wnd_proc(
                         settings_ui::ID_CHK_HUD_BARS => {
                             if let Some(cfg) = app.state.widgets.get_mut(&wid) {
                                 cfg.set_opt("show_bars", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
+                                changed = true;
+                            }
+                        }
+                        settings_ui::ID_CMB_PROC_SORT if notify == CBN_SELCHANGE => {
+                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
+                                let sort = if settings_ui::read_combo(hwnd, ctrl_id) == 1 {
+                                    "memory"
+                                } else {
+                                    "cpu"
+                                };
+                                cfg.set_opt("sort_by", serde_json::json!(sort));
+                                changed = true;
+                            }
+                        }
+                        settings_ui::ID_CMB_GPU_IDX if notify == CBN_SELCHANGE => {
+                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
+                                let idx = settings_ui::read_combo(hwnd, ctrl_id);
+                                cfg.set_opt("gpu_index", serde_json::json!(idx));
                                 changed = true;
                             }
                         }

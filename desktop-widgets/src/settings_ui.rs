@@ -67,6 +67,12 @@ pub const ID_CHK_HUD_NET: i32 = 4064;
 pub const ID_CHK_HUD_DISK: i32 = 4065;
 pub const ID_CHK_HUD_TOP: i32 = 4066;
 pub const ID_CHK_HUD_BARS: i32 = 4067;
+pub const ID_GRP_PROC_OPTS: i32 = 4070;
+pub const ID_LBL_PROC_SORT: i32 = 4071;
+pub const ID_CMB_PROC_SORT: i32 = 4072;
+pub const ID_GRP_GPU_OPTS: i32 = 4075;
+pub const ID_LBL_GPU_IDX: i32 = 4076;
+pub const ID_CMB_GPU_IDX: i32 = 4077;
 pub const ID_BTN_CLOSE: i32 = 4099;
 
 const BST_UNCHECKED: usize = 0;
@@ -424,6 +430,24 @@ pub fn create_settings_window() -> Result<SettingsWindow> {
         let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Top Process", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 96, 446, 110, 20, ID_CHK_HUD_TOP)?;
         let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Show Bars", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 216, 446, 110, 20, ID_CHK_HUD_BARS)?;
 
+        // ── Top Processes Options group ──
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Top Processes Options", BS_GROUPBOX as u32, 0, rx, 396, rw, 84, ID_GRP_PROC_OPTS)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("STATIC"), "Sort by:", 0, 0, rx + 12, 422, 54, 20, ID_LBL_PROC_SORT)?;
+        let cmb_psort = create_ctrl(hwnd, hinst, font, w!("COMBOBOX"), "", (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0, 0, rx + 72, 418, 170, 100, ID_CMB_PROC_SORT)?;
+        for item in ["CPU Usage (%)", "Memory (RAM MB)"] {
+            let w_item = to_wide(item);
+            SendMessageW(cmb_psort, CB_ADDSTRING, WPARAM(0), LPARAM(w_item.as_ptr() as isize));
+        }
+
+        // ── GPU Pill Options group ──
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "GPU Pill Options", BS_GROUPBOX as u32, 0, rx, 396, rw, 84, ID_GRP_GPU_OPTS)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("STATIC"), "Target GPU:", 0, 0, rx + 12, 422, 78, 20, ID_LBL_GPU_IDX)?;
+        let cmb_gidx = create_ctrl(hwnd, hinst, font, w!("COMBOBOX"), "", (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0, 0, rx + 94, 418, 150, 120, ID_CMB_GPU_IDX)?;
+        for item in ["GPU 0 (Primary)", "GPU 1", "GPU 2", "GPU 3"] {
+            let w_item = to_wide(item);
+            SendMessageW(cmb_gidx, CB_ADDSTRING, WPARAM(0), LPARAM(w_item.as_ptr() as isize));
+        }
+
         // Close button
         let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Close", (BS_PUSHBUTTON as u32) | WS_TABSTOP.0, 0, rx + rw - 92, 486, 92, 28, ID_BTN_CLOSE)?;
 
@@ -516,24 +540,40 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
             // Populate context-specific Layout options
             if let Ok(cmb_layout) = GetDlgItem(sw.hwnd, ID_CMB_LAYOUT) {
                 SendMessageW(cmb_layout, CB_RESETCONTENT, WPARAM(0), LPARAM(0));
-                if cfg.kind == "system_hud" {
-                    for item in ["Compact Strip", "Vertical Card", "Expanded Panel"] {
-                        let w_item = to_wide(item);
-                        SendMessageW(cmb_layout, CB_ADDSTRING, WPARAM(0), LPARAM(w_item.as_ptr() as isize));
+                match cfg.kind.as_str() {
+                    "system_hud" => {
+                        for item in ["Compact Strip", "Vertical Card", "Expanded Panel"] {
+                            let w_item = to_wide(item);
+                            SendMessageW(cmb_layout, CB_ADDSTRING, WPARAM(0), LPARAM(w_item.as_ptr() as isize));
+                        }
+                        let l_idx = match cfg.layout.as_str() {
+                            "compact" => 0,
+                            "expanded" => 2,
+                            _ => 1,
+                        };
+                        SendMessageW(cmb_layout, CB_SETCURSEL, WPARAM(l_idx), LPARAM(0));
                     }
-                    let l_idx = match cfg.layout.as_str() {
-                        "compact" => 0,
-                        "expanded" => 2,
-                        _ => 1,
-                    };
-                    SendMessageW(cmb_layout, CB_SETCURSEL, WPARAM(l_idx), LPARAM(0));
-                } else {
-                    for item in ["Horizontal", "Stacked"] {
-                        let w_item = to_wide(item);
-                        SendMessageW(cmb_layout, CB_ADDSTRING, WPARAM(0), LPARAM(w_item.as_ptr() as isize));
+                    "cpu_cores" => {
+                        for item in ["Equalizer Bars", "Core Grid"] {
+                            let w_item = to_wide(item);
+                            SendMessageW(cmb_layout, CB_ADDSTRING, WPARAM(0), LPARAM(w_item.as_ptr() as isize));
+                        }
+                        let l_idx = if cfg.layout == "stacked" { 1 } else { 0 };
+                        SendMessageW(cmb_layout, CB_SETCURSEL, WPARAM(l_idx), LPARAM(0));
                     }
-                    let l_idx = if cfg.layout == "stacked" { 1 } else { 0 };
-                    SendMessageW(cmb_layout, CB_SETCURSEL, WPARAM(l_idx), LPARAM(0));
+                    "net_speed" | "cpu_ram_pill" | "gpu_pill" => {
+                        for item in ["Horizontal", "Stacked"] {
+                            let w_item = to_wide(item);
+                            SendMessageW(cmb_layout, CB_ADDSTRING, WPARAM(0), LPARAM(w_item.as_ptr() as isize));
+                        }
+                        let l_idx = if cfg.layout == "stacked" { 1 } else { 0 };
+                        SendMessageW(cmb_layout, CB_SETCURSEL, WPARAM(l_idx), LPARAM(0));
+                    }
+                    _ => {
+                        let w_item = to_wide("Card");
+                        SendMessageW(cmb_layout, CB_ADDSTRING, WPARAM(0), LPARAM(w_item.as_ptr() as isize));
+                        SendMessageW(cmb_layout, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+                    }
                 }
             }
             set_combo(
@@ -564,12 +604,12 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
             );
             set_text(sw.hwnd, ID_BTN_BG_COLOR, &format!("Background ({})", cfg.bg_color));
             set_text(sw.hwnd, ID_BTN_TEXT_COLOR, &format!("Text ({})", cfg.text_color));
-            if cfg.kind == "system_hud" {
-                set_text(sw.hwnd, ID_BTN_DOWN_COLOR, &format!("Accent ({})", cfg.accent_color));
-                set_text(sw.hwnd, ID_BTN_UP_COLOR, &format!("Secondary ({})", cfg.upload_color));
-            } else {
+            if cfg.kind == "net_speed" {
                 set_text(sw.hwnd, ID_BTN_DOWN_COLOR, &format!("Download ({})", cfg.download_color));
                 set_text(sw.hwnd, ID_BTN_UP_COLOR, &format!("Upload ({})", cfg.upload_color));
+            } else {
+                set_text(sw.hwnd, ID_BTN_DOWN_COLOR, &format!("Accent ({})", cfg.accent_color));
+                set_text(sw.hwnd, ID_BTN_UP_COLOR, &format!("Secondary ({})", cfg.upload_color));
             }
 
             let font_pct = (cfg.font_scale * 100.0).round() as i32;
@@ -585,7 +625,11 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
             set_check(sw.hwnd, ID_CHK_CLICK_THROUGH, cfg.click_through);
             set_check(sw.hwnd, ID_CHK_SNAP, cfg.snap_to_edges);
 
+            let is_net = cfg.kind == "net_speed";
             let is_hud = cfg.kind == "system_hud";
+            let is_proc = cfg.kind == "top_processes";
+            let is_gpu_pill = cfg.kind == "gpu_pill";
+
             for id in [
                 ID_GRP_NET_OPTS,
                 ID_LBL_NET_UNIT,
@@ -594,7 +638,7 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
                 ID_LBL_NET_NIC,
                 ID_CMB_NET_NIC,
             ] {
-                set_ctrl_visible(sw.hwnd, id, !is_hud);
+                set_ctrl_visible(sw.hwnd, id, is_net);
             }
             for id in [
                 ID_GRP_HUD_OPTS,
@@ -608,6 +652,12 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
             ] {
                 set_ctrl_visible(sw.hwnd, id, is_hud);
             }
+            for id in [ID_GRP_PROC_OPTS, ID_LBL_PROC_SORT, ID_CMB_PROC_SORT] {
+                set_ctrl_visible(sw.hwnd, id, is_proc);
+            }
+            for id in [ID_GRP_GPU_OPTS, ID_LBL_GPU_IDX, ID_CMB_GPU_IDX] {
+                set_ctrl_visible(sw.hwnd, id, is_gpu_pill);
+            }
 
             if is_hud {
                 set_check(sw.hwnd, ID_CHK_HUD_CPU, cfg.opt_bool("show_cpu", true));
@@ -617,7 +667,7 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
                 set_check(sw.hwnd, ID_CHK_HUD_DISK, cfg.opt_bool("show_disk", true));
                 set_check(sw.hwnd, ID_CHK_HUD_TOP, cfg.opt_bool("show_top_process", true));
                 set_check(sw.hwnd, ID_CHK_HUD_BARS, cfg.opt_bool("show_bars", true));
-            } else {
+            } else if is_net {
                 let unit = cfg.opt_str("unit", "bytes");
                 set_combo(sw.hwnd, ID_CMB_NET_UNIT, if unit == "bits" { 1 } else { 0 });
                 set_check(sw.hwnd, ID_CHK_NET_ARROWS, cfg.opt_bool("show_arrows", true));
@@ -629,6 +679,17 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
                     .position(|n| n.eq_ignore_ascii_case(&cur_nic))
                     .unwrap_or(0);
                 set_combo(sw.hwnd, ID_CMB_NET_NIC, nic_idx);
+            } else if is_proc {
+                let sort = cfg.opt_str("sort_by", "cpu");
+                set_combo(sw.hwnd, ID_CMB_PROC_SORT, if sort == "memory" { 1 } else { 0 });
+            } else if is_gpu_pill {
+                let gidx = cfg
+                    .options
+                    .get("gpu_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    .min(3) as usize;
+                set_combo(sw.hwnd, ID_CMB_GPU_IDX, gidx);
             }
         }
     }

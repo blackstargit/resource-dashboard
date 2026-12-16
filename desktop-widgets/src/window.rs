@@ -300,7 +300,7 @@ pub fn show_widget_context_menu(hwnd: HWND, cfg: &WidgetConfig) -> i32 {
         }
 
         // Layout submenu
-        if cfg.kind == "net_speed" {
+        if matches!(cfg.kind.as_str(), "net_speed" | "cpu_ram_pill" | "gpu_pill") {
             if let Ok(layout_menu) = CreatePopupMenu() {
                 let _ = AppendMenuW(
                     layout_menu,
@@ -313,6 +313,22 @@ pub fn show_widget_context_menu(hwnd: HWND, cfg: &WidgetConfig) -> i32 {
                     MF_STRING | if cfg.layout == "stacked" { MF_CHECKED } else { Default::default() },
                     CMD_LAYOUT_STACKED as usize,
                     w!("Stacked (2-Line)"),
+                );
+                let _ = AppendMenuW(menu, MF_POPUP, layout_menu.0 as usize, w!("Layout"));
+            }
+        } else if cfg.kind == "cpu_cores" {
+            if let Ok(layout_menu) = CreatePopupMenu() {
+                let _ = AppendMenuW(
+                    layout_menu,
+                    MF_STRING | if cfg.layout != "stacked" { MF_CHECKED } else { Default::default() },
+                    CMD_LAYOUT_HORIZ as usize,
+                    w!("Equalizer Bars"),
+                );
+                let _ = AppendMenuW(
+                    layout_menu,
+                    MF_STRING | if cfg.layout == "stacked" { MF_CHECKED } else { Default::default() },
+                    CMD_LAYOUT_STACKED as usize,
+                    w!("Core Grid"),
                 );
                 let _ = AppendMenuW(menu, MF_POPUP, layout_menu.0 as usize, w!("Layout"));
             }

@@ -405,4 +405,102 @@ impl D2DRenderer {
         }
         Ok(())
     }
+
+    /// Draw a vertical utilization bar (bottom-up fill) for CPU core equalizers.
+    pub fn draw_vertical_bar(
+        &self,
+        rect: D2D_RECT_F,
+        percent: f64,
+        fill_hex: &str,
+        text_hex: &str,
+        transparent_bg: bool,
+    ) -> Result<()> {
+        let h = (rect.bottom - rect.top).max(2.0);
+        let w = (rect.right - rect.left).max(2.0);
+        let radius = (w * 0.35).min(3.0);
+        let clamped = if percent.is_finite() {
+            (percent / 100.0).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let (tr, tg, tb) = parse_hex_rgb(text_hex, (0.95, 0.96, 0.98));
+        let (fr, fg, fb) = parse_hex_rgb(fill_hex, (0.22, 0.74, 0.97));
+        unsafe {
+            let track_brush = self.target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: tr,
+                    g: tg,
+                    b: tb,
+                    a: if transparent_bg { 0.28 } else { 0.14 },
+                },
+                None,
+            )?;
+            self.target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &track_brush,
+            );
+
+            let fill_h = (h * clamped).clamp(0.0, h);
+            if fill_h >= 1.5 {
+                let fill_brush = self.target.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: fr,
+                        g: fg,
+                        b: fb,
+                        a: 0.95,
+                    },
+                    None,
+                )?;
+                self.target.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: rect.left,
+                            top: rect.bottom - fill_h,
+                            right: rect.right,
+                            bottom: rect.bottom,
+                        },
+                        radiusX: radius,
+                        radiusY: radius,
+                    },
+                    &fill_brush,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Draw a tinted rounded heatmap tile (used by the CPU Core Grid layout).
+    pub fn draw_tinted_tile(
+        &self,
+        rect: D2D_RECT_F,
+        fill_hex: &str,
+        alpha: f32,
+        radius: f32,
+    ) -> Result<()> {
+        let (r, g, b) = parse_hex_rgb(fill_hex, (0.22, 0.74, 0.97));
+        unsafe {
+            let brush = self.target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r,
+                    g,
+                    b,
+                    a: alpha.clamp(0.05, 0.95),
+                },
+                None,
+            )?;
+            self.target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &brush,
+            );
+        }
+        Ok(())
+    }
 }

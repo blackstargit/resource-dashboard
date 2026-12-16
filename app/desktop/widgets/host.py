@@ -165,6 +165,8 @@ class RustWidgetHost:
         self._sub_interval: float = 1.0
         self._custom_nic_sampler: NetworkSampler | None = None
         self._want_top_processes: bool = False
+        self._top_procs_limit: int = 3
+        self._top_procs_sort: str = "cpu"
         self._top_procs_cache: list[dict[str, Any]] = []
         self._top_procs_mono: float = 0.0
 
@@ -258,12 +260,16 @@ class RustWidgetHost:
 
     # ── Internal orchestration ────────────────────────────────────────────────
 
-    def _needed_telemetry(self, state: dict[str, Any]) -> tuple[frozenset[str], float, str, bool]:
-        """Compute (topics, min_interval_s, net_interface, want_top_processes) for visible widgets."""
+    def _needed_telemetry(
+        self, state: dict[str, Any]
+    ) -> tuple[frozenset[str], float, str, bool, int, str]:
+        """Compute (topics, min_interval_s, net_interface, want_procs, proc_limit, proc_sort)."""
         topics: set[str] = set()
         min_ms: int | None = None
         net_iface = "auto"
         want_procs = False
+        proc_limit = 3
+        proc_sort = "cpu"
 
         for wid, cfg in state.get("widgets", {}).items():
             if not cfg.get("visible"):
@@ -275,11 +281,17 @@ class RustWidgetHost:
             opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
             if kind == "net_speed":
                 net_iface = str(opts.get("interface", "auto"))
-            if kind == "system_hud" and opts.get("show_top_process", False):
+            elif kind == "system_hud" and opts.get("show_top_process", False):
                 want_procs = True
+            elif kind == "top_processes":
+                want_procs = True
+                proc_limit = max(proc_limit, int(opts.get("max_rows", 5)))
+                sort_val = str(opts.get("sort_by", "cpu")).strip().lower()
+                if sort_val in ("cpu", "memory"):
+                    proc_sort = sort_val
 
         interval_s = max(0.25, (min_ms or 1000) / 1000.0)
-        return frozenset(topics), interval_s, net_iface, want_procs
+        return frozenset(topics), interval_s, net_iface, want_procs, proc_limit, proc_sort
 
     def _reconcile_unlocked(self) -> None:
         """Align child process and TelemetryHub subscription with current widget state."""
@@ -300,8 +312,12 @@ class RustWidgetHost:
             self._unsubscribe_unlocked()
             return
 
-        topics, interval_s, net_iface, want_procs = self._needed_telemetry(state)
+        topics, interval_s, net_iface, want_procs, proc_limit, proc_sort = self._needed_telemetry(state)
+        if proc_sort != self._top_procs_sort or proc_limit != self._top_procs_limit:
+            self._top_procs_mono = 0.0
         self._want_top_processes = want_procs
+        self._top_procs_limit = proc_limit
+        self._top_procs_sort = proc_sort
         if not want_procs:
             self._top_procs_cache = []
             self._top_procs_mono = 0.0
@@ -461,6 +477,8 @@ class RustWidgetHost:
             proc = self._proc
             custom_sampler = self._custom_nic_sampler
             want_procs = self._want_top_processes
+            proc_limit = self._top_procs_limit
+            proc_sort = self._top_procs_sort
             last_procs_mono = self._top_procs_mono
             cached_procs = self._top_procs_cache
         if proc is None or proc.poll() is not None:
@@ -481,7 +499,7 @@ class RustWidgetHost:
             now_mono = time.monotonic()
             if (now_mono - last_procs_mono) >= 2.0 or not cached_procs:
                 try:
-                    top = processes_collector.get_top_processes(limit=3, sort_by="cpu")
+                    top = processes_collector.get_top_processes(limit=proc_limit, sort_by=proc_sort)
                     rows = [
                         {
                             "pid": int(p.get("pid", 0)),
@@ -491,7 +509,7 @@ class RustWidgetHost:
                             "memory_mb": float(p.get("memory_mb") or 0.0),
                             "gpu_memory_mb": p.get("gpu_memory_mb"),
                         }
-                        for p in (top.get("processes") or [])[:3]
+                        for p in (top.get("processes") or [])[:proc_limit]
                     ]
                     with self._lock:
                         self._top_procs_cache = rows

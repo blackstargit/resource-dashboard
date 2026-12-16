@@ -808,6 +808,63 @@ def test_system_hud_dynamic_topics_and_live_ipc():
             hub.stop()
 
 
+def test_phase3_component_widgets_schema_and_live_ipc():
+    from app.collectors.registry import CollectorRegistry, CollectorSpec
+    from app.core.telemetry import TelemetryHub
+    from app.desktop.widgets import RustWidgetHost, WidgetConfigStore, find_widgets_executable
+    from app.desktop.widgets.store import topics_for_widget
+
+    tmp_dir = Path(tempfile.mkdtemp())
+    store = WidgetConfigStore(path=tmp_dir / "widgets.json")
+
+    expected = {
+        "cpu_ram_pill": frozenset({"cpu", "ram"}),
+        "gpu_pill": frozenset({"gpus"}),
+        "multi_gpu_card": frozenset({"gpus"}),
+        "cpu_cores": frozenset({"cpu"}),
+        "storage_drives": frozenset({"disk", "disks"}),
+        "top_processes": frozenset(),
+    }
+    for wid, expected_topics in expected.items():
+        cfg = store.get_widget(wid)
+        assert cfg is not None, f"missing default widget {wid}"
+        assert topics_for_widget(cfg) == expected_topics, (wid, topics_for_widget(cfg))
+
+    # Option sanitization checks
+    tp = store.update_widget("top_processes", options={"sort_by": "memory", "max_rows": 99})
+    assert tp["options"]["sort_by"] == "memory"
+    assert tp["options"]["max_rows"] == 8  # clamped to max 8
+    gp = store.update_widget("gpu_pill", options={"gpu_index": 2})
+    assert gp["options"]["gpu_index"] == 2
+
+    exe = find_widgets_executable()
+    if os.name == "nt" and exe is not None:
+        reg = CollectorRegistry()
+        reg.register(CollectorSpec(name="cpu", collect=lambda: {"percent": 28.0, "count": 8, "freq_mhz": 3600.0, "per_core_percent": [10, 20, 30, 40, 50, 60, 70, 80]}, available=lambda: True))
+        reg.register(CollectorSpec(name="ram", collect=lambda: {"used_gb": 12.0, "total_gb": 32.0, "percent": 37.5}, available=lambda: True))
+        reg.register(CollectorSpec(name="gpus", collect=lambda: [{"gpu_id": 0, "name": "NVIDIA GeForce RTX 4070", "load_percent": 35.0, "memory_used_gb": 3.0, "memory_total_gb": 12.0, "temp_celsius": 55.0}], available=lambda: True))
+        reg.register(CollectorSpec(name="disk", collect=lambda: {"used_gb": 200.0, "total_gb": 500.0, "free_gb": 300.0, "percent": 40.0}, available=lambda: True))
+        reg.register(CollectorSpec(name="disks", collect=lambda: [
+            {"mount": "C:\\", "device": "C:", "fstype": "NTFS", "total_gb": 500.0, "used_gb": 200.0, "free_gb": 300.0, "percent": 40.0},
+            {"mount": "X:\\", "device": "X:", "fstype": "NTFS", "total_gb": 1000.0, "used_gb": 600.0, "free_gb": 400.0, "percent": 60.0},
+        ], available=lambda: True))
+
+        hub = TelemetryHub(registry=reg, node_id="phase3-test")
+        host = RustWidgetHost(store=store, exe_path=exe)
+        try:
+            host.attach_hub(hub)
+            for wid in ("cpu_ram_pill", "gpu_pill", "multi_gpu_card", "cpu_cores", "storage_drives", "top_processes"):
+                host.set_widget_visible(wid, True)
+            assert host._proc is not None and host._proc.poll() is None
+            time.sleep(0.5)
+            assert host._proc is not None and host._proc.poll() is None
+            host.hide_all()
+            assert host._proc is None
+        finally:
+            host.detach_hub()
+            hub.stop()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

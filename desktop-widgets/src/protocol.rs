@@ -221,6 +221,25 @@ pub struct DiskTelemetry {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[allow(dead_code)]
+pub struct DriveEntry {
+    #[serde(default)]
+    pub mount: String,
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub fstype: String,
+    #[serde(default)]
+    pub total_gb: f64,
+    #[serde(default)]
+    pub used_gb: f64,
+    #[serde(default)]
+    pub free_gb: f64,
+    #[serde(default)]
+    pub percent: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
 pub struct ProcessEntry {
     #[serde(default)]
     pub pid: u32,
@@ -252,6 +271,8 @@ pub struct TelemetrySnapshot {
     #[serde(default)]
     pub disk: Option<DiskTelemetry>,
     #[serde(default)]
+    pub disks: Option<Vec<DriveEntry>>,
+    #[serde(default)]
     pub top_processes: Option<Vec<ProcessEntry>>,
 }
 
@@ -276,6 +297,8 @@ pub enum InboundMessage {
         gpus: Option<Vec<GpuTelemetry>>,
         #[serde(default)]
         disk: Option<DiskTelemetry>,
+        #[serde(default)]
+        disks: Option<Vec<DriveEntry>>,
         #[serde(default)]
         top_processes: Option<Vec<ProcessEntry>>,
     },

@@ -833,7 +833,7 @@ def test_phase3_component_widgets_schema_and_live_ipc():
     # Option sanitization checks
     tp = store.update_widget("top_processes", options={"sort_by": "memory", "max_rows": 99})
     assert tp["options"]["sort_by"] == "memory"
-    assert tp["options"]["max_rows"] == 8  # clamped to max 8
+    assert tp["options"]["max_rows"] == 10  # clamped to max 10
     gp = store.update_widget("gpu_pill", options={"gpu_index": 2})
     assert gp["options"]["gpu_index"] == 2
 
@@ -953,6 +953,121 @@ def test_phase5_sparkline_and_history_widgets():
             assert live_host._proc is None
         finally:
             live_host.detach_hub()
+            hub.stop()
+
+
+def test_widget_maker_v2_custom_blocks_crud_and_live_ipc():
+    import json
+    from app.collectors.registry import CollectorRegistry, CollectorSpec
+    from app.core.telemetry import TelemetryHub
+    from app.desktop.widgets import (
+        RustWidgetHost,
+        WidgetConfigStore,
+        find_widgets_executable,
+        make_block,
+    )
+    from app.desktop.widgets.store import SCHEMA_VERSION, topics_for_widget
+
+    tmp_dir = Path(tempfile.mkdtemp())
+    cfg_file = tmp_dir / "widgets.json"
+
+    # Simulate a legacy v1 widgets.json to verify lossless migration to v2.
+    v1_payload = {
+        "version": 1,
+        "widgets": {
+            "net_speed": {
+                "widget_id": "net_speed",
+                "kind": "net_speed",
+                "label": "Network Speed",
+                "visible": False,
+                "x": 120,
+                "y": 40,
+                "bg_opacity": 0,
+                "options": {"unit": "bits", "interface": "auto"},
+            }
+        },
+    }
+    cfg_file.write_text(json.dumps(v1_payload), encoding="utf-8")
+
+    store = WidgetConfigStore(path=cfg_file)
+    snap = store.snapshot()
+    assert snap["version"] == SCHEMA_VERSION
+    migrated_net = snap["widgets"]["net_speed"]
+    assert migrated_net["builtin"] is True
+    assert migrated_net["x"] == 120 and migrated_net["y"] == 40
+    assert migrated_net["bg_opacity"] == 0
+    assert migrated_net["options"]["unit"] == "bits"
+    assert migrated_net["blocks"][0]["type"] == "network"
+
+    # Create a custom vertical widget with multiple configured blocks.
+    custom = store.create_widget(
+        "Widget Vertical",
+        layout="vertical",
+        visible=False,
+        blocks=[
+            make_block("cpu", mode="summary", show_freq=True),
+            make_block("top_processes", count=6, sort_by="gpu_memory", show_vram=True),
+            make_block("storage", mode="all", max_drives=4),
+            make_block("system_info", show_uptime=True, show_hostname=True, show_battery=True),
+        ],
+    )
+    assert custom["kind"] == "custom"
+    assert custom["builtin"] is False
+    assert custom["layout"] == "vertical"
+    assert custom["label"] == "Widget Vertical"
+    assert custom["blocks"][1]["count"] == 6
+    assert custom["blocks"][1]["sort_by"] == "gpu_memory"
+    assert topics_for_widget(custom) == frozenset({"cpu", "disk", "disks", "system"})
+
+    # Duplicate a horizontal built-in widget into a vertical editable custom widget.
+    dup = store.duplicate_widget("net_speed", new_label="Net Vertical", new_layout="vertical")
+    assert dup["kind"] == "custom"
+    assert dup["builtin"] is False
+    assert dup["layout"] == "vertical"
+    assert dup["label"] == "Net Vertical"
+    assert dup["x"] == -1 and dup["y"] == -1
+    assert dup["blocks"][0]["type"] == "network"
+
+    # Built-in widgets cannot be deleted; custom widgets can and persist across reload.
+    assert store.delete_widget("net_speed") is False
+    assert store.delete_widget(dup["widget_id"]) is True
+    reloaded = WidgetConfigStore(path=cfg_file)
+    assert reloaded.get_widget(dup["widget_id"]) is None
+    assert reloaded.get_widget(custom["widget_id"]) is not None
+
+    exe = find_widgets_executable()
+    if os.name == "nt" and exe is not None:
+        reg = CollectorRegistry()
+        reg.register(CollectorSpec(name="cpu", collect=lambda: {"percent": 25.0, "count": 8, "freq_mhz": 3900.0}, available=lambda: True))
+        reg.register(CollectorSpec(name="disk", collect=lambda: {"used_gb": 250.0, "total_gb": 500.0, "free_gb": 250.0, "percent": 50.0}, available=lambda: True))
+        reg.register(CollectorSpec(name="disks", collect=lambda: [{"mount": "C:\\", "device": "C:", "fstype": "NTFS", "total_gb": 500.0, "used_gb": 250.0, "free_gb": 250.0, "percent": 50.0}], available=lambda: True))
+        reg.register(CollectorSpec(name="system", collect=lambda: {"hostname": "TEST-PC", "uptime_seconds": 7200, "battery_percent": 85.0, "battery_plugged": True}, available=lambda: True))
+
+        hub = TelemetryHub(registry=reg, node_id="maker-test")
+        host = RustWidgetHost(store=reloaded, exe_path=exe)
+        try:
+            host.attach_hub(hub)
+            wid = custom["widget_id"]
+            host.set_widget_visible(wid, True)
+            assert host._proc is not None and host._proc.poll() is None
+            assert any(w_id == wid and vis for w_id, _lbl, vis in host.list_widgets())
+            time.sleep(0.4)
+            assert host._proc is not None and host._proc.poll() is None
+
+            # Switch custom widget from vertical to horizontal live.
+            reloaded.update_widget(wid, layout="horizontal")
+            with host._lock:
+                host._send_config_unlocked(refresh_interfaces=False)
+            time.sleep(0.3)
+            assert host._proc is not None and host._proc.poll() is None
+
+            # Delete custom widget live and ensure host shuts down cleanly when none visible.
+            reloaded.delete_widget(wid)
+            with host._lock:
+                host._reconcile_unlocked()
+            assert host._proc is None
+        finally:
+            host.detach_hub()
             hub.stop()
 
 

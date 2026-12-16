@@ -244,6 +244,20 @@ class RustWidgetHost:
         cfg = self.store.get_widget(widget_id)
         return bool(cfg and cfg.get("visible"))
 
+    def list_widgets(self) -> list[tuple[str, str, bool]]:
+        """Return [(widget_id, label, visible), ...] across built-in and custom widgets."""
+        snap = self.store.snapshot()
+        return [
+            (wid, str(cfg.get("label") or wid), bool(cfg.get("visible")))
+            for wid, cfg in snap.get("widgets", {}).items()
+        ]
+
+    def toggle_widget(self, widget_id: str) -> bool:
+        cfg = self.store.get_widget(widget_id)
+        if cfg is None:
+            return False
+        return self.set_widget_visible(widget_id, not bool(cfg.get("visible")))
+
     def set_widget_visible(self, widget_id: str, visible: bool) -> bool:
         updated = self.store.update_widget(widget_id, visible=bool(visible))
         with self._lock:
@@ -309,7 +323,22 @@ class RustWidgetHost:
             ms = int(cfg.get("refresh_ms", 1000))
             min_ms = ms if min_ms is None else min(min_ms, ms)
             opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
-            if kind == "net_speed":
+            if kind == "custom":
+                for blk in cfg.get("blocks") or []:
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = str(blk.get("type", "")).lower()
+                    if btype == "network":
+                        iface = str(blk.get("interface", "auto")).strip()
+                        if iface and iface != "auto":
+                            net_iface = iface
+                    elif btype == "top_processes":
+                        want_procs = True
+                        proc_limit = max(proc_limit, min(10, max(1, int(blk.get("count", 5)))))
+                        sort_val = str(blk.get("sort_by", "cpu")).strip().lower()
+                        if sort_val in ("cpu", "memory", "gpu_memory"):
+                            proc_sort = sort_val
+            elif kind == "net_speed":
                 net_iface = str(opts.get("interface", "auto"))
             elif kind == "system_hud" and opts.get("show_top_process", False):
                 want_procs = True
@@ -317,7 +346,7 @@ class RustWidgetHost:
                 want_procs = True
                 proc_limit = max(proc_limit, int(opts.get("max_rows", 5)))
                 sort_val = str(opts.get("sort_by", "cpu")).strip().lower()
-                if sort_val in ("cpu", "memory"):
+                if sort_val in ("cpu", "memory", "gpu_memory"):
                     proc_sort = sort_val
 
         interval_s = max(0.25, (min_ms or 1000) / 1000.0)
@@ -396,7 +425,12 @@ class RustWidgetHost:
             if not cfg.get("visible"):
                 continue
             kind = cfg.get("kind", wid)
-            if kind in ("history_summary", "top_apps_history"):
+            if kind == "custom":
+                for blk in cfg.get("blocks") or []:
+                    if isinstance(blk, dict) and blk.get("type") in ("history_summary", "top_apps_history"):
+                        rk = str(blk.get("range", "24h")).strip()
+                        ranges.add(rk if rk in ("1h", "24h", "7d", "30d") else "24h")
+            elif kind in ("history_summary", "top_apps_history"):
                 opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
                 rk = str(opts.get("range", "24h")).strip()
                 if rk in ("1h", "24h", "7d", "30d"):

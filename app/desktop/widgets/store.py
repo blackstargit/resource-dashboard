@@ -1,16 +1,15 @@
 """
 app/desktop/widgets/store.py
 ============================
-Persistent configuration store for desktop widgets (`widgets.json`).
+Persistent configuration store for desktop widgets (`widgets.json`, schema v2).
 
-Stores per-widget visibility, screen coordinates, size/layout, appearance
-(background color, 0-100% opacity including transparent text-only mode, text &
-accent colors, font scale, corner radius), behavior flags (pin above taskbar,
-always on top, lock position, click-through, edge snapping), and widget-specific
-options.
+Supports both built-in preset widgets and unlimited user-created custom widgets
+composed from an ordered list of 11 modular `blocks[]`, each with per-block
+detail options (e.g. top-process count 1-10, GPU target, NIC adapter, history
+range).
 
-Forward-compatible: missing widgets or newly introduced keys are backfilled from
-`DEFAULT_WIDGETS` on load, and writes are atomic (`mkstemp` + `os.replace`).
+Backwards-compatible: v1 `widgets.json` files are automatically migrated to v2
+with their saved positions, colors, opacity, visibility, and options intact.
 """
 from __future__ import annotations
 
@@ -22,71 +21,245 @@ import re
 import tempfile
 import threading
 from typing import Any
+import uuid
 
 from app.core import config
 from app.core.logging import get_logger
 
 logger = get_logger("desktop.widgets.store")
 
-SCHEMA_VERSION: int = 1
+SCHEMA_VERSION: int = 2
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_SAFE_ID_RE = re.compile(r"[^a-z0-9_-]+")
 _VALID_SIZES = frozenset({"small", "medium", "large"})
-_VALID_LAYOUTS = frozenset({"horizontal", "stacked", "compact", "card", "expanded"})
+_VALID_LAYOUTS = frozenset({"horizontal", "vertical", "stacked", "compact", "card", "expanded"})
+
+BLOCK_DEFAULTS: dict[str, dict[str, Any]] = {
+    "cpu": {
+        "type": "cpu",
+        "mode": "summary",      # summary | bars | grid
+        "show_freq": True,
+        "show_threads": False,
+        "show_bar": True,
+    },
+    "ram": {
+        "type": "ram",
+        "format": "gb_pct",     # gb_pct | pct | gb
+        "show_swap": False,
+        "show_bar": True,
+    },
+    "gpu": {
+        "type": "gpu",
+        "target": "all",        # all | 0 | 1 | 2 | 3
+        "show_load": True,
+        "show_vram": True,
+        "show_temp": True,
+        "show_power": False,
+        "show_clocks": False,
+        "show_fan": False,
+        "show_bars": True,
+    },
+    "network": {
+        "type": "network",
+        "interface": "auto",    # auto | all | <NIC name>
+        "unit": "bytes",        # bytes | bits
+        "show_arrows": True,
+        "show_totals": False,
+    },
+    "storage": {
+        "type": "storage",
+        "mode": "primary",      # primary | all
+        "max_drives": 4,        # 1..8
+        "show_free": True,
+        "show_bars": True,
+    },
+    "top_processes": {
+        "type": "top_processes",
+        "count": 5,             # 1..10
+        "sort_by": "cpu",       # cpu | memory | gpu_memory
+        "show_ram": True,
+        "show_vram": False,
+        "show_pid": False,
+    },
+    "fps": {
+        "type": "fps",
+        "show_frametime": True,
+        "show_1pct_low": True,
+    },
+    "sparkline": {
+        "type": "sparkline",
+        "metric": "cpu",        # cpu | ram | gpu | network | all
+        "height": "compact",    # compact | tall
+    },
+    "history_summary": {
+        "type": "history_summary",
+        "range": "24h",         # 1h | 24h | 7d | 30d
+        "show_cpu": True,
+        "show_ram": True,
+        "show_gpu": True,
+    },
+    "top_apps_history": {
+        "type": "top_apps_history",
+        "range": "24h",         # 1h | 24h | 7d | 30d
+        "count": 5,             # 1..8
+        "show_bars": True,
+    },
+    "system_info": {
+        "type": "system_info",
+        "show_uptime": True,
+        "show_hostname": True,
+        "show_battery": True,
+    },
+}
+
+
+def make_block(block_type: str, **overrides: Any) -> dict[str, Any]:
+    """Create a validated block dict with defaults for `block_type`."""
+    if block_type not in BLOCK_DEFAULTS:
+        raise ValueError(f"Unknown block type {block_type!r}")
+    blk = deepcopy(BLOCK_DEFAULTS[block_type])
+    blk.update(overrides)
+    return sanitize_block(blk)
+
+
+def _clamp_int(val: Any, lo: int, hi: int, default: int) -> int:
+    try:
+        return max(lo, min(hi, int(val)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _clamp_float(val: Any, lo: float, hi: float, default: float) -> float:
+    try:
+        return round(max(lo, min(hi, float(val))), 2)
+    except (TypeError, ValueError):
+        return default
+
+
+def _valid_hex(val: Any, default: str) -> str:
+    if isinstance(val, str):
+        cleaned = val.strip()
+        if _HEX_COLOR_RE.match(cleaned):
+            return cleaned.upper()
+    return default
+
+
+def sanitize_block(raw: Any) -> dict[str, Any]:
+    """Validate and clamp a single composable metric block."""
+    if not isinstance(raw, dict):
+        return deepcopy(BLOCK_DEFAULTS["cpu"])
+    btype = str(raw.get("type", "")).strip().lower()
+    if btype not in BLOCK_DEFAULTS:
+        return deepcopy(BLOCK_DEFAULTS["cpu"])
+    base = deepcopy(BLOCK_DEFAULTS[btype])
+
+    for k, default_v in base.items():
+        if k == "type" or k not in raw:
+            continue
+        v = raw[k]
+        if isinstance(default_v, bool):
+            base[k] = bool(v)
+        elif isinstance(default_v, int):
+            if k == "count":
+                hi = 10 if btype == "top_processes" else 8
+                base[k] = _clamp_int(v, 1, hi, default_v)
+            elif k == "max_drives":
+                base[k] = _clamp_int(v, 1, 8, default_v)
+            else:
+                base[k] = _clamp_int(v, 0, 1000, default_v)
+        elif isinstance(default_v, str):
+            s = str(v).strip()
+            if k == "mode":
+                allowed = ("summary", "bars", "grid") if btype == "cpu" else ("primary", "all")
+                if s in allowed:
+                    base[k] = s
+            elif k == "format" and s in ("gb_pct", "pct", "gb"):
+                base[k] = s
+            elif k == "target" and s in ("all", "0", "1", "2", "3"):
+                base[k] = s
+            elif k == "unit" and s in ("bytes", "bits"):
+                base[k] = s
+            elif k == "sort_by" and s in ("cpu", "memory", "gpu_memory"):
+                base[k] = s
+            elif k == "metric" and s in ("cpu", "ram", "gpu", "network", "all"):
+                base[k] = s
+            elif k == "height" and s in ("compact", "tall"):
+                base[k] = s
+            elif k == "range" and s in ("1h", "24h", "7d", "30d"):
+                base[k] = s
+            elif k == "interface" and s:
+                base[k] = s
+    return base
+
+
+def _base_widget(
+    widget_id: str,
+    kind: str,
+    label: str,
+    *,
+    builtin: bool = True,
+    size: str = "medium",
+    layout: str = "vertical",
+    bg_opacity: int = 84,
+    accent_color: str = "#38BDF8",
+    upload_color: str = "#34D399",
+    corner_radius: int = 10,
+    pin_above_taskbar: bool = False,
+    refresh_ms: int = 1000,
+    options: dict[str, Any] | None = None,
+    blocks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "widget_id": widget_id,
+        "kind": kind,
+        "label": label,
+        "builtin": builtin,
+        "visible": False,
+        "x": -1,
+        "y": -1,
+        "size": size,
+        "layout": layout,
+        "bg_color": "#0F172A",
+        "bg_opacity": bg_opacity,
+        "text_color": "#F8FAFC",
+        "accent_color": accent_color,
+        "upload_color": upload_color,
+        "download_color": "#38BDF8",
+        "font_scale": 1.0,
+        "corner_radius": corner_radius,
+        "always_on_top": True,
+        "pin_above_taskbar": pin_above_taskbar,
+        "locked": False,
+        "click_through": False,
+        "snap_to_edges": True,
+        "refresh_ms": refresh_ms,
+        "options": deepcopy(options) if options else {},
+        "blocks": deepcopy(blocks) if blocks is not None else [],
+    }
+
 
 DEFAULT_WIDGETS: dict[str, dict[str, Any]] = {
-    "net_speed": {
-        "widget_id": "net_speed",
-        "kind": "net_speed",
-        "label": "Net Speed Pill",
-        "visible": False,
-        "x": -1,
-        "y": -1,
-        "size": "small",
-        "layout": "horizontal",
-        "bg_color": "#0F172A",
-        "bg_opacity": 82,
-        "text_color": "#F8FAFC",
-        "accent_color": "#38BDF8",
-        "upload_color": "#34D399",
-        "download_color": "#38BDF8",
-        "font_scale": 1.0,
-        "corner_radius": 8,
-        "always_on_top": True,
-        "pin_above_taskbar": True,
-        "locked": False,
-        "click_through": False,
-        "snap_to_edges": True,
-        "refresh_ms": 500,
-        "options": {
-            "unit": "bytes",
-            "interface": "auto",
-            "show_arrows": True,
-        },
-    },
-    "system_hud": {
-        "widget_id": "system_hud",
-        "kind": "system_hud",
-        "label": "System Overview HUD",
-        "visible": False,
-        "x": -1,
-        "y": -1,
-        "size": "medium",
-        "layout": "card",
-        "bg_color": "#0F172A",
-        "bg_opacity": 84,
-        "text_color": "#F8FAFC",
-        "accent_color": "#38BDF8",
-        "upload_color": "#34D399",
-        "download_color": "#38BDF8",
-        "font_scale": 1.0,
-        "corner_radius": 10,
-        "always_on_top": True,
-        "pin_above_taskbar": False,
-        "locked": False,
-        "click_through": False,
-        "snap_to_edges": True,
-        "refresh_ms": 1000,
-        "options": {
+    "net_speed": _base_widget(
+        "net_speed",
+        "net_speed",
+        "Net Speed Pill",
+        size="small",
+        layout="horizontal",
+        bg_opacity=82,
+        corner_radius=8,
+        pin_above_taskbar=True,
+        refresh_ms=500,
+        options={"unit": "bytes", "interface": "auto", "show_arrows": True},
+        blocks=[make_block("network", interface="auto", unit="bytes", show_arrows=True)],
+    ),
+    "system_hud": _base_widget(
+        "system_hud",
+        "system_hud",
+        "System Overview HUD",
+        size="medium",
+        layout="card",
+        refresh_ms=1000,
+        options={
             "show_cpu": True,
             "show_ram": True,
             "show_gpu": True,
@@ -97,272 +270,138 @@ DEFAULT_WIDGETS: dict[str, dict[str, Any]] = {
             "show_bars": True,
             "unit": "bytes",
         },
-    },
-    "cpu_ram_pill": {
-        "widget_id": "cpu_ram_pill",
-        "kind": "cpu_ram_pill",
-        "label": "CPU + RAM Mini Pill",
-        "visible": False,
-        "x": -1,
-        "y": -1,
-        "size": "small",
-        "layout": "horizontal",
-        "bg_color": "#0F172A",
-        "bg_opacity": 82,
-        "text_color": "#F8FAFC",
-        "accent_color": "#38BDF8",
-        "upload_color": "#A78BFA",
-        "download_color": "#38BDF8",
-        "font_scale": 1.0,
-        "corner_radius": 8,
-        "always_on_top": True,
-        "pin_above_taskbar": True,
-        "locked": False,
-        "click_through": False,
-        "snap_to_edges": True,
-        "refresh_ms": 1000,
-        "options": {},
-    },
-    "gpu_pill": {
-        "widget_id": "gpu_pill",
-        "kind": "gpu_pill",
-        "label": "GPU Mini Pill",
-        "visible": False,
-        "x": -1,
-        "y": -1,
-        "size": "small",
-        "layout": "horizontal",
-        "bg_color": "#0F172A",
-        "bg_opacity": 82,
-        "text_color": "#F8FAFC",
-        "accent_color": "#34D399",
-        "upload_color": "#F59E0B",
-        "download_color": "#38BDF8",
-        "font_scale": 1.0,
-        "corner_radius": 8,
-        "always_on_top": True,
-        "pin_above_taskbar": True,
-        "locked": False,
-        "click_through": False,
-        "snap_to_edges": True,
-        "refresh_ms": 1000,
-        "options": {
-            "gpu_index": 0,
-        },
-    },
-    "multi_gpu_card": {
-        "widget_id": "multi_gpu_card",
-        "kind": "multi_gpu_card",
-        "label": "Multi-GPU Detail Card",
-        "visible": False,
-        "x": -1,
-        "y": -1,
-        "size": "medium",
-        "layout": "card",
-        "bg_color": "#0F172A",
-        "bg_opacity": 84,
-        "text_color": "#F8FAFC",
-        "accent_color": "#34D399",
-        "upload_color": "#F59E0B",
-        "download_color": "#38BDF8",
-        "font_scale": 1.0,
-        "corner_radius": 10,
-        "always_on_top": True,
-        "pin_above_taskbar": False,
-        "locked": False,
-        "click_through": False,
-        "snap_to_edges": True,
-        "refresh_ms": 1000,
-        "options": {},
-    },
-    "cpu_cores": {
-        "widget_id": "cpu_cores",
-        "kind": "cpu_cores",
-        "label": "CPU Per-Core Bars",
-        "visible": False,
-        "x": -1,
-        "y": -1,
-        "size": "medium",
-        "layout": "horizontal",
-        "bg_color": "#0F172A",
-        "bg_opacity": 84,
-        "text_color": "#F8FAFC",
-        "accent_color": "#38BDF8",
-        "upload_color": "#34D399",
-        "download_color": "#38BDF8",
-        "font_scale": 1.0,
-        "corner_radius": 10,
-        "always_on_top": True,
-        "pin_above_taskbar": False,
-        "locked": False,
-        "click_through": False,
-        "snap_to_edges": True,
-        "refresh_ms": 1000,
-        "options": {},
-    },
-    "storage_drives": {
-        "widget_id": "storage_drives",
-        "kind": "storage_drives",
-        "label": "Storage & Drives Card",
-        "visible": False,
-        "x": -1,
-        "y": -1,
-        "size": "medium",
-        "layout": "card",
-        "bg_color": "#0F172A",
-        "bg_opacity": 84,
-        "text_color": "#F8FAFC",
-        "accent_color": "#38BDF8",
-        "upload_color": "#34D399",
-        "download_color": "#38BDF8",
-        "font_scale": 1.0,
-        "corner_radius": 10,
-        "always_on_top": True,
-        "pin_above_taskbar": False,
-        "locked": False,
-        "click_through": False,
-        "snap_to_edges": True,
-        "refresh_ms": 2000,
-        "options": {},
-    },
-    "top_processes": {
-        "widget_id": "top_processes",
-        "kind": "top_processes",
-        "label": "Top Processes Monitor",
-        "visible": False,
-        "x": -1,
-        "y": -1,
-        "size": "medium",
-        "layout": "card",
-        "bg_color": "#0F172A",
-        "bg_opacity": 84,
-        "text_color": "#F8FAFC",
-        "accent_color": "#38BDF8",
-        "upload_color": "#34D399",
-        "download_color": "#38BDF8",
-        "font_scale": 1.0,
-        "corner_radius": 10,
-        "always_on_top": True,
-        "pin_above_taskbar": False,
-        "locked": False,
-        "click_through": False,
-        "snap_to_edges": True,
-        "refresh_ms": 2000,
-        "options": {
-            "sort_by": "cpu",
-            "max_rows": 5,
-        },
-    },
-    "fps_badge": {
-        "widget_id": "fps_badge",
-        "kind": "fps_badge",
-        "label": "FPS Counter Badge",
-        "visible": False,
-        "x": -1,
-        "y": -1,
-        "size": "medium",
-        "layout": "horizontal",
-        "bg_color": "#0F172A",
-        "bg_opacity": 0,
-        "text_color": "#F8FAFC",
-        "accent_color": "#34D399",
-        "upload_color": "#34D399",
-        "download_color": "#38BDF8",
-        "font_scale": 1.0,
-        "corner_radius": 8,
-        "always_on_top": True,
-        "pin_above_taskbar": True,
-        "locked": False,
-        "click_through": False,
-        "snap_to_edges": True,
-        "refresh_ms": 500,
-        "options": {},
-    },
-    "live_sparkline": {
-        "widget_id": "live_sparkline",
-        "kind": "live_sparkline",
-        "label": "Live Sparkline Graph",
-        "visible": False,
-        "x": -1,
-        "y": -1,
-        "size": "medium",
-        "layout": "card",
-        "bg_color": "#0F172A",
-        "bg_opacity": 84,
-        "text_color": "#F8FAFC",
-        "accent_color": "#38BDF8",
-        "upload_color": "#34D399",
-        "download_color": "#38BDF8",
-        "font_scale": 1.0,
-        "corner_radius": 10,
-        "always_on_top": True,
-        "pin_above_taskbar": False,
-        "locked": False,
-        "click_through": False,
-        "snap_to_edges": True,
-        "refresh_ms": 1000,
-        "options": {
-            "metric": "cpu",
-        },
-    },
-    "history_summary": {
-        "widget_id": "history_summary",
-        "kind": "history_summary",
-        "label": "History Summary Card",
-        "visible": False,
-        "x": -1,
-        "y": -1,
-        "size": "medium",
-        "layout": "card",
-        "bg_color": "#0F172A",
-        "bg_opacity": 84,
-        "text_color": "#F8FAFC",
-        "accent_color": "#38BDF8",
-        "upload_color": "#34D399",
-        "download_color": "#38BDF8",
-        "font_scale": 1.0,
-        "corner_radius": 10,
-        "always_on_top": True,
-        "pin_above_taskbar": False,
-        "locked": False,
-        "click_through": False,
-        "snap_to_edges": True,
-        "refresh_ms": 2000,
-        "options": {
-            "range": "24h",
-        },
-    },
-    "top_apps_history": {
-        "widget_id": "top_apps_history",
-        "kind": "top_apps_history",
-        "label": "Top Apps History Card",
-        "visible": False,
-        "x": -1,
-        "y": -1,
-        "size": "medium",
-        "layout": "card",
-        "bg_color": "#0F172A",
-        "bg_opacity": 84,
-        "text_color": "#F8FAFC",
-        "accent_color": "#38BDF8",
-        "upload_color": "#34D399",
-        "download_color": "#38BDF8",
-        "font_scale": 1.0,
-        "corner_radius": 10,
-        "always_on_top": True,
-        "pin_above_taskbar": False,
-        "locked": False,
-        "click_through": False,
-        "snap_to_edges": True,
-        "refresh_ms": 2000,
-        "options": {
-            "range": "24h",
-            "max_rows": 5,
-        },
-    },
+        blocks=[
+            make_block("cpu", show_freq=True, show_bar=True),
+            make_block("ram", format="gb_pct", show_bar=True),
+            make_block("gpu", target="all", show_load=True, show_vram=True, show_temp=True, show_bars=True),
+            make_block("network", show_arrows=True),
+            make_block("storage", mode="primary", show_free=True, show_bars=True),
+            make_block("top_processes", count=1, sort_by="cpu", show_ram=False),
+        ],
+    ),
+    "cpu_ram_pill": _base_widget(
+        "cpu_ram_pill",
+        "cpu_ram_pill",
+        "CPU + RAM Mini Pill",
+        size="small",
+        layout="horizontal",
+        bg_opacity=82,
+        upload_color="#A78BFA",
+        corner_radius=8,
+        pin_above_taskbar=True,
+        blocks=[
+            make_block("cpu", show_freq=False, show_bar=False),
+            make_block("ram", format="pct", show_bar=False),
+        ],
+    ),
+    "gpu_pill": _base_widget(
+        "gpu_pill",
+        "gpu_pill",
+        "GPU Mini Pill",
+        size="small",
+        layout="horizontal",
+        bg_opacity=82,
+        accent_color="#34D399",
+        upload_color="#F59E0B",
+        corner_radius=8,
+        pin_above_taskbar=True,
+        options={"gpu_index": 0},
+        blocks=[make_block("gpu", target="0", show_load=True, show_vram=True, show_temp=True, show_bars=False)],
+    ),
+    "multi_gpu_card": _base_widget(
+        "multi_gpu_card",
+        "multi_gpu_card",
+        "Multi-GPU Detail Card",
+        size="medium",
+        layout="card",
+        accent_color="#34D399",
+        upload_color="#F59E0B",
+        blocks=[
+            make_block(
+                "gpu",
+                target="all",
+                show_load=True,
+                show_vram=True,
+                show_temp=True,
+                show_power=True,
+                show_clocks=True,
+                show_fan=True,
+                show_bars=True,
+            )
+        ],
+    ),
+    "cpu_cores": _base_widget(
+        "cpu_cores",
+        "cpu_cores",
+        "CPU Per-Core Bars",
+        size="medium",
+        layout="horizontal",
+        blocks=[make_block("cpu", mode="bars", show_freq=True, show_bar=False)],
+    ),
+    "storage_drives": _base_widget(
+        "storage_drives",
+        "storage_drives",
+        "Storage & Drives Card",
+        size="medium",
+        layout="card",
+        refresh_ms=2000,
+        blocks=[make_block("storage", mode="all", max_drives=6, show_free=True, show_bars=True)],
+    ),
+    "top_processes": _base_widget(
+        "top_processes",
+        "top_processes",
+        "Top Processes Monitor",
+        size="medium",
+        layout="card",
+        refresh_ms=2000,
+        options={"sort_by": "cpu", "max_rows": 5},
+        blocks=[make_block("top_processes", count=5, sort_by="cpu", show_ram=True)],
+    ),
+    "fps_badge": _base_widget(
+        "fps_badge",
+        "fps_badge",
+        "FPS Counter Badge",
+        size="medium",
+        layout="horizontal",
+        bg_opacity=0,
+        accent_color="#34D399",
+        corner_radius=8,
+        pin_above_taskbar=True,
+        refresh_ms=500,
+        blocks=[make_block("fps", show_frametime=True, show_1pct_low=True)],
+    ),
+    "live_sparkline": _base_widget(
+        "live_sparkline",
+        "live_sparkline",
+        "Live Sparkline Graph",
+        size="medium",
+        layout="card",
+        options={"metric": "cpu"},
+        blocks=[make_block("sparkline", metric="cpu", height="compact")],
+    ),
+    "history_summary": _base_widget(
+        "history_summary",
+        "history_summary",
+        "History Summary Card",
+        size="medium",
+        layout="card",
+        refresh_ms=2000,
+        options={"range": "24h"},
+        blocks=[make_block("history_summary", range="24h")],
+    ),
+    "top_apps_history": _base_widget(
+        "top_apps_history",
+        "top_apps_history",
+        "Top Apps History Card",
+        size="medium",
+        layout="card",
+        refresh_ms=2000,
+        options={"range": "24h", "max_rows": 5},
+        blocks=[make_block("top_apps_history", range="24h", count=5, show_bars=True)],
+    ),
 }
 
-# Static baseline topics per widget kind (kinds with per-row toggles resolve dynamically).
+# Static baseline topics per legacy built-in widget kind.
 WIDGET_TOPICS: dict[str, frozenset[str]] = {
     "net_speed": frozenset({"network"}),
     "cpu_ram_pill": frozenset({"cpu", "ram"}),
@@ -377,12 +416,48 @@ WIDGET_TOPICS: dict[str, frozenset[str]] = {
 }
 
 
+def topics_for_block(block: dict[str, Any]) -> frozenset[str]:
+    """Return TelemetryHub topics required by a single composable block."""
+    btype = str(block.get("type", "")).strip().lower()
+    if btype == "cpu":
+        return frozenset({"cpu"})
+    if btype == "ram":
+        return frozenset({"ram"})
+    if btype == "gpu":
+        return frozenset({"gpus"})
+    if btype == "network":
+        return frozenset({"network"})
+    if btype == "storage":
+        return frozenset({"disk", "disks"}) if block.get("mode") == "all" else frozenset({"disk"})
+    if btype == "sparkline":
+        metric = str(block.get("metric", "cpu")).strip().lower()
+        if metric == "ram":
+            return frozenset({"ram"})
+        if metric == "gpu":
+            return frozenset({"gpus"})
+        if metric == "network":
+            return frozenset({"network"})
+        if metric == "all":
+            return frozenset({"cpu", "ram", "gpus"})
+        return frozenset({"cpu"})
+    if btype == "system_info":
+        return frozenset({"system"})
+    return frozenset()
+
+
 def topics_for_widget(cfg: dict[str, Any]) -> frozenset[str]:
     """Return the exact TelemetryHub topic names required by a widget config."""
     kind = str(cfg.get("kind") or cfg.get("widget_id") or "")
+    if kind == "custom":
+        topics: set[str] = set()
+        for blk in cfg.get("blocks") or []:
+            if isinstance(blk, dict):
+                topics.update(topics_for_block(blk))
+        return frozenset(topics)
+
     opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
     if kind == "system_hud":
-        topics: set[str] = set()
+        topics = set()
         if opts.get("show_cpu", True):
             topics.add("cpu")
         if opts.get("show_ram", True):
@@ -415,33 +490,46 @@ def default_widgets_file() -> Path:
     return config.DATA_DIR / "data" / "widgets.json"
 
 
-def _clamp_int(val: Any, lo: int, hi: int, default: int) -> int:
-    try:
-        return max(lo, min(hi, int(val)))
-    except (TypeError, ValueError):
-        return default
-
-
-def _clamp_float(val: Any, lo: float, hi: float, default: float) -> float:
-    try:
-        return round(max(lo, min(hi, float(val))), 2)
-    except (TypeError, ValueError):
-        return default
-
-
-def _valid_hex(val: Any, default: str) -> str:
-    if isinstance(val, str):
-        cleaned = val.strip()
-        if _HEX_COLOR_RE.match(cleaned):
-            return cleaned.upper()
-    return default
+def _slugify_widget_id(label: str, existing: set[str]) -> str:
+    slug = _SAFE_ID_RE.sub("_", label.strip().lower()).strip("_")[:24] or "widget"
+    base = f"custom_{slug}"
+    if base not in existing:
+        return base
+    for n in range(2, 1000):
+        cand = f"{base}_{n}"
+        if cand not in existing:
+            return cand
+    return f"custom_{uuid.uuid4().hex[:8]}"
 
 
 def _sanitize_widget(widget_id: str, raw: dict[str, Any] | None) -> dict[str, Any]:
-    base = deepcopy(DEFAULT_WIDGETS[widget_id])
+    if widget_id in DEFAULT_WIDGETS:
+        base = deepcopy(DEFAULT_WIDGETS[widget_id])
+    else:
+        raw_label = str((raw or {}).get("label") or widget_id).strip()[:48] or "Custom Widget"
+        base = _base_widget(
+            widget_id,
+            "custom",
+            raw_label,
+            builtin=False,
+            size="medium",
+            layout="vertical",
+            blocks=[make_block("cpu"), make_block("ram")],
+        )
+
     if not isinstance(raw, dict):
         return base
 
+    # Allow built-in widgets to be promoted to `kind="custom"` if the user edits their blocks.
+    raw_kind = str(raw.get("kind", base["kind"])).strip().lower()
+    if raw_kind == "custom":
+        base["kind"] = "custom"
+
+    raw_label = str(raw.get("label", base["label"])).strip()[:48]
+    if raw_label:
+        base["label"] = raw_label
+
+    base["builtin"] = bool(raw.get("builtin", widget_id in DEFAULT_WIDGETS))
     base["visible"] = bool(raw.get("visible", base["visible"]))
     base["x"] = _clamp_int(raw.get("x", base["x"]), -32768, 32767, base["x"])
     base["y"] = _clamp_int(raw.get("y", base["y"]), -32768, 32767, base["y"])
@@ -477,7 +565,7 @@ def _sanitize_widget(widget_id: str, raw: dict[str, Any] | None) -> dict[str, An
                 opts[k] = bool(v)
             elif isinstance(default_v, int):
                 if k == "max_rows":
-                    opts[k] = _clamp_int(v, 3, 8, default_v)
+                    opts[k] = _clamp_int(v, 1, 10, default_v)
                 elif k == "gpu_index":
                     opts[k] = _clamp_int(v, 0, 15, default_v)
                 else:
@@ -486,7 +574,7 @@ def _sanitize_widget(widget_id: str, raw: dict[str, Any] | None) -> dict[str, An
                 s = str(v).strip()
                 if k == "unit" and s not in ("bytes", "bits"):
                     continue
-                if k == "sort_by" and s not in ("cpu", "memory"):
+                if k == "sort_by" and s not in ("cpu", "memory", "gpu_memory"):
                     continue
                 if k == "metric" and s not in ("cpu", "ram", "gpu", "network", "all"):
                     continue
@@ -498,21 +586,41 @@ def _sanitize_widget(widget_id: str, raw: dict[str, Any] | None) -> dict[str, An
                 opts[k] = v
         base["options"] = opts
 
+    raw_blocks = raw.get("blocks")
+    if isinstance(raw_blocks, list) and raw_blocks:
+        base["blocks"] = [sanitize_block(b) for b in raw_blocks[:16] if isinstance(b, dict)]
+    elif not base.get("blocks") and widget_id in DEFAULT_WIDGETS:
+        base["blocks"] = deepcopy(DEFAULT_WIDGETS[widget_id]["blocks"])
+
     return base
 
 
 def normalize_state(raw: dict[str, Any] | None) -> dict[str, Any]:
-    """Validate and merge raw widget state against `DEFAULT_WIDGETS`."""
+    """Validate and merge raw widget state (built-ins + unlimited custom widgets)."""
     raw_widgets = raw.get("widgets") if isinstance(raw, dict) else None
     widgets: dict[str, dict[str, Any]] = {}
+
+    if not isinstance(raw_widgets, dict) or not raw_widgets:
+        for widget_id in DEFAULT_WIDGETS:
+            widgets[widget_id] = _sanitize_widget(widget_id, None)
+        return {"version": SCHEMA_VERSION, "widgets": widgets}
+
+    # Preserve built-ins (adding any newly added built-ins from upgrades), then custom widgets.
     for widget_id in DEFAULT_WIDGETS:
-        entry = raw_widgets.get(widget_id) if isinstance(raw_widgets, dict) else None
+        entry = raw_widgets.get(widget_id)
         widgets[widget_id] = _sanitize_widget(widget_id, entry)
+
+    for widget_id, entry in raw_widgets.items():
+        if widget_id in widgets or not isinstance(widget_id, str) or not widget_id.strip():
+            continue
+        if isinstance(entry, dict):
+            widgets[widget_id] = _sanitize_widget(widget_id, entry)
+
     return {"version": SCHEMA_VERSION, "widgets": widgets}
 
 
 class WidgetConfigStore:
-    """Thread-safe persistent store for desktop widget configuration."""
+    """Thread-safe persistent store for built-in and custom desktop widgets."""
 
     def __init__(self, path: Path | None = None) -> None:
         self.path: Path = path if path is not None else default_widgets_file()
@@ -558,6 +666,68 @@ class WidgetConfigStore:
             self._state = normalize_state(raw_state)
             self._save_unlocked()
             return deepcopy(self._state)
+
+    def create_widget(
+        self,
+        label: str,
+        *,
+        layout: str = "vertical",
+        blocks: list[dict[str, Any]] | None = None,
+        visible: bool = True,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        with self._lock:
+            wid = _slugify_widget_id(label, set(self._state["widgets"].keys()))
+            raw: dict[str, Any] = {
+                "widget_id": wid,
+                "kind": "custom",
+                "label": label.strip() or "Custom Widget",
+                "builtin": False,
+                "visible": visible,
+                "layout": layout,
+                "blocks": blocks if blocks is not None else [make_block("cpu"), make_block("ram")],
+                **extra,
+            }
+            item = _sanitize_widget(wid, raw)
+            self._state["widgets"][wid] = item
+            self._save_unlocked()
+            return deepcopy(item)
+
+    def duplicate_widget(
+        self,
+        source_id: str,
+        *,
+        new_label: str | None = None,
+        new_layout: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            src = self._state["widgets"].get(source_id)
+            if src is None:
+                raise KeyError(f"Unknown widget {source_id!r}")
+            cloned = deepcopy(src)
+            label = (new_label or f"{src['label']} Copy").strip()
+            wid = _slugify_widget_id(label, set(self._state["widgets"].keys()))
+            cloned["widget_id"] = wid
+            cloned["kind"] = "custom"
+            cloned["builtin"] = False
+            cloned["label"] = label
+            cloned["x"] = -1
+            cloned["y"] = -1
+            if new_layout:
+                cloned["layout"] = new_layout
+            item = _sanitize_widget(wid, cloned)
+            self._state["widgets"][wid] = item
+            self._save_unlocked()
+            return deepcopy(item)
+
+    def delete_widget(self, widget_id: str) -> bool:
+        with self._lock:
+            item = self._state["widgets"].get(widget_id)
+            if item is None or item.get("builtin"):
+                return False
+            del self._state["widgets"][widget_id]
+            self._save_unlocked()
+            return True
 
     def update_widget(self, widget_id: str, **fields: Any) -> dict[str, Any]:
         with self._lock:

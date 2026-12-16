@@ -30,6 +30,7 @@ pub const CMD_LAYOUT_STACKED: i32 = 3011;
 pub const CMD_LAYOUT_COMPACT: i32 = 3012;
 pub const CMD_LAYOUT_CARD: i32 = 3013;
 pub const CMD_LAYOUT_EXPANDED: i32 = 3014;
+pub const CMD_LAYOUT_VERTICAL: i32 = 3015;
 pub const CMD_RANGE_1H: i32 = 3050;
 pub const CMD_RANGE_24H: i32 = 3051;
 pub const CMD_RANGE_7D: i32 = 3052;
@@ -316,7 +317,14 @@ pub fn show_widget_context_menu(hwnd: HWND, cfg: &WidgetConfig) -> i32 {
         }
 
         // Layout submenu
-        if matches!(cfg.kind.as_str(), "net_speed" | "cpu_ram_pill" | "gpu_pill" | "fps_badge") {
+        if cfg.kind == "custom" {
+            if let Ok(layout_menu) = CreatePopupMenu() {
+                let _ = AppendMenuW(layout_menu, MF_STRING | if cfg.layout == "horizontal" || cfg.layout == "compact" { MF_CHECKED } else { Default::default() }, CMD_LAYOUT_HORIZ as usize, w!("Horizontal"));
+                let _ = AppendMenuW(layout_menu, MF_STRING | if cfg.layout == "vertical" || cfg.layout == "card" || cfg.layout == "stacked" { MF_CHECKED } else { Default::default() }, CMD_LAYOUT_VERTICAL as usize, w!("Vertical"));
+                let _ = AppendMenuW(layout_menu, MF_STRING | if cfg.layout == "expanded" { MF_CHECKED } else { Default::default() }, CMD_LAYOUT_EXPANDED as usize, w!("Expanded Panel"));
+                let _ = AppendMenuW(menu, MF_POPUP, layout_menu.0 as usize, w!("Orientation"));
+            }
+        } else if matches!(cfg.kind.as_str(), "net_speed" | "cpu_ram_pill" | "gpu_pill" | "fps_badge") {
             if let Ok(layout_menu) = CreatePopupMenu() {
                 let _ = AppendMenuW(
                     layout_menu,

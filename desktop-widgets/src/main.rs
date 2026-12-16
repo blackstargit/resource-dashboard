@@ -68,6 +68,19 @@ fn hiword(v: usize) -> u16 {
 
 impl AppState {
     fn sync_all_widgets(&mut self) {
+        // Destroy windows for any deleted custom widgets cleanly.
+        let removed: Vec<String> = self
+            .windows
+            .keys()
+            .filter(|id| !self.state.widgets.contains_key(*id))
+            .cloned()
+            .collect();
+        for wid in removed {
+            if let Some(win) = self.windows.remove(&wid) {
+                self.hwnd_to_id.remove(&(win.hwnd.0 as isize));
+                win.destroy();
+            }
+        }
         let ids: Vec<String> = self.state.widgets.keys().cloned().collect();
         for wid in ids {
             self.sync_widget(&wid);
@@ -77,9 +90,21 @@ impl AppState {
 
     fn needs_fps(&self) -> bool {
         self.state.widgets.values().any(|cfg| {
-            cfg.visible
-                && (cfg.kind == "fps_badge"
-                    || (cfg.kind == "system_hud" && cfg.opt_bool("show_fps", false)))
+            if !cfg.visible {
+                return false;
+            }
+            if cfg.kind == "fps_badge"
+                || (cfg.kind == "system_hud" && cfg.opt_bool("show_fps", false))
+            {
+                return true;
+            }
+            if cfg.kind == "custom" {
+                return cfg
+                    .blocks
+                    .iter()
+                    .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("fps"));
+            }
+            false
         })
     }
 
@@ -111,12 +136,24 @@ impl AppState {
             return;
         }
         self.telemetry.fps = Some(self.fps_monitor.sample());
-        for wid in ["fps_badge", "system_hud"] {
-            if let Some(cfg) = self.state.widgets.get(wid) {
-                if cfg.visible && (wid == "fps_badge" || cfg.opt_bool("show_fps", false)) {
-                    self.paint_widget(wid);
-                }
-            }
+        let ids: Vec<String> = self
+            .state
+            .widgets
+            .iter()
+            .filter(|(_, cfg)| {
+                cfg.visible
+                    && (cfg.kind == "fps_badge"
+                        || (cfg.kind == "system_hud" && cfg.opt_bool("show_fps", false))
+                        || (cfg.kind == "custom"
+                            && cfg
+                                .blocks
+                                .iter()
+                                .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("fps"))))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for wid in ids {
+            self.paint_widget(&wid);
         }
     }
 
@@ -272,6 +309,7 @@ impl AppState {
                 disk,
                 disks,
                 top_processes,
+                system,
             } => {
                 self.telemetry.ts = ts;
                 if network.is_some() {
@@ -294,6 +332,9 @@ impl AppState {
                 }
                 if top_processes.is_some() {
                     self.telemetry.top_processes = top_processes;
+                }
+                if system.is_some() {
+                    self.telemetry.system = system;
                 }
                 let snap_copy = self.telemetry.clone();
                 self.telemetry.live_rings.push_snapshot(&snap_copy);
@@ -575,6 +616,7 @@ fn apply_context_menu_cmd(wid: &str, cmd: i32) {
                     window::CMD_SIZE_MEDIUM => cfg.size = "medium".to_string(),
                     window::CMD_SIZE_LARGE => cfg.size = "large".to_string(),
                     window::CMD_LAYOUT_HORIZ => cfg.layout = "horizontal".to_string(),
+                    window::CMD_LAYOUT_VERTICAL => cfg.layout = "vertical".to_string(),
                     window::CMD_LAYOUT_STACKED => cfg.layout = "stacked".to_string(),
                     window::CMD_LAYOUT_COMPACT => cfg.layout = "compact".to_string(),
                     window::CMD_LAYOUT_CARD => cfg.layout = "card".to_string(),

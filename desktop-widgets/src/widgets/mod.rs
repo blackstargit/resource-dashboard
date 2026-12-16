@@ -1,4 +1,5 @@
 pub mod component_badges;
+pub mod composer;
 pub mod detail_cards;
 pub mod fps_badge;
 pub mod history_widgets;
@@ -11,6 +12,7 @@ use windows::core::Result;
 
 pub fn widget_dimensions(cfg: &WidgetConfig, telemetry: &TelemetrySnapshot) -> (i32, i32) {
     match cfg.kind.as_str() {
+        "custom" => composer::dimensions(cfg, telemetry),
         "net_speed" => net_speed::dimensions(cfg),
         "system_hud" => system_hud::dimensions(cfg, telemetry),
         "cpu_ram_pill" => component_badges::cpu_ram_dimensions(cfg),
@@ -35,6 +37,7 @@ pub fn render_widget(
     height: f32,
 ) -> Result<()> {
     match cfg.kind.as_str() {
+        "custom" => composer::render(renderer, cfg, telemetry, width, height),
         "net_speed" => net_speed::render(renderer, cfg, telemetry, width, height),
         "system_hud" => system_hud::render(renderer, cfg, telemetry, width, height),
         "cpu_ram_pill" => component_badges::render_cpu_ram(renderer, cfg, telemetry, width, height),

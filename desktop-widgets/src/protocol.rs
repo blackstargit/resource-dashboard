@@ -19,6 +19,8 @@ pub struct WidgetConfig {
     pub kind: String,
     pub label: String,
     #[serde(default)]
+    pub builtin: bool,
+    #[serde(default)]
     pub visible: bool,
     #[serde(default = "default_coord")]
     pub x: i32,
@@ -58,6 +60,8 @@ pub struct WidgetConfig {
     pub refresh_ms: u32,
     #[serde(default)]
     pub options: serde_json::Value,
+    #[serde(default)]
+    pub blocks: Vec<serde_json::Value>,
 }
 
 fn default_coord() -> i32 {
@@ -257,6 +261,21 @@ pub struct ProcessEntry {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[allow(dead_code)]
+pub struct SystemTelemetry {
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub uptime_seconds: u64,
+    #[serde(default)]
+    pub battery_percent: Option<f64>,
+    #[serde(default)]
+    pub battery_plugged: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
 pub struct FpsTelemetry {
     #[serde(default)]
     pub fps: Option<f64>,
@@ -376,6 +395,7 @@ pub struct TelemetrySnapshot {
     pub disk: Option<DiskTelemetry>,
     pub disks: Option<Vec<DriveEntry>>,
     pub top_processes: Option<Vec<ProcessEntry>>,
+    pub system: Option<SystemTelemetry>,
     pub fps: Option<FpsTelemetry>,
     pub live_rings: LiveRingBuffers,
     pub history_by_range: HashMap<String, HistoryRangeData>,
@@ -406,6 +426,8 @@ pub enum InboundMessage {
         disks: Option<Vec<DriveEntry>>,
         #[serde(default)]
         top_processes: Option<Vec<ProcessEntry>>,
+        #[serde(default)]
+        system: Option<SystemTelemetry>,
     },
     History(HistoryRangeData),
     Cmd {

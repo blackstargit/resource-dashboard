@@ -358,6 +358,7 @@ def run_tray(
             menu_open_box[0] = False
             return
         registered_widgets = widget_manager.widgets()
+        dynamic_widget_ids: list[str] = []
         startup_checked = startup_checked_box[0]
         try:
             user32.AppendMenuW(menu, MF_STRING, ID_OPEN, "Open Dashboard")
@@ -369,11 +370,24 @@ def run_tray(
                 f"{controller.status_text}  (v{APP_VERSION})",
             )
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-            if registered_widgets:
-                host_ready = widget_host is None or widget_host.is_available()
+            if widget_host is not None:
+                host_ready = widget_host.is_available()
                 action_flags = MF_STRING if host_ready else (MF_STRING | MF_GRAYED)
-                if widget_host is not None:
-                    user32.AppendMenuW(menu, action_flags, ID_WIDGET_SETTINGS, "Widget Settings...")
+                user32.AppendMenuW(menu, action_flags, ID_WIDGET_SETTINGS, "Widget Studio...")
+                submenu = user32.CreatePopupMenu()
+                if submenu:
+                    for idx, (wid, label, checked) in enumerate(widget_host.list_widgets()):
+                        dynamic_widget_ids.append(wid)
+                        flags = MF_STRING | (MF_CHECKED if checked else 0)
+                        if not host_ready:
+                            flags |= MF_GRAYED
+                        user32.AppendMenuW(submenu, flags, ID_WIDGET_BASE + idx, label)
+                    user32.AppendMenuW(submenu, MF_SEPARATOR, 0, None)
+                    user32.AppendMenuW(submenu, action_flags, ID_WIDGET_HIDE_ALL, "Hide All Widgets")
+                    user32.AppendMenuW(submenu, action_flags, ID_WIDGET_RESET_POS, "Reset Widget Positions")
+                    user32.AppendMenuW(menu, MF_POPUP, submenu, "Widgets")
+                user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            elif registered_widgets:
                 submenu = user32.CreatePopupMenu()
                 if submenu:
                     for idx, widget in enumerate(registered_widgets):
@@ -385,13 +399,7 @@ def run_tray(
                             )
                             checked = False
                         flags = MF_STRING | (MF_CHECKED if checked else 0)
-                        if not host_ready:
-                            flags |= MF_GRAYED
                         user32.AppendMenuW(submenu, flags, ID_WIDGET_BASE + idx, widget.label)
-                    if widget_host is not None:
-                        user32.AppendMenuW(submenu, MF_SEPARATOR, 0, None)
-                        user32.AppendMenuW(submenu, action_flags, ID_WIDGET_HIDE_ALL, "Hide All Widgets")
-                        user32.AppendMenuW(submenu, action_flags, ID_WIDGET_RESET_POS, "Reset Widget Positions")
                     user32.AppendMenuW(menu, MF_POPUP, submenu, "Widgets")
                 user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             startup_flags = MF_STRING | (MF_CHECKED if startup_checked else 0)
@@ -438,6 +446,9 @@ def run_tray(
             threading.Thread(target=widget_host.hide_all, daemon=True).start()
         elif cmd == ID_WIDGET_RESET_POS and widget_host is not None:
             threading.Thread(target=widget_host.reset_positions, daemon=True).start()
+        elif widget_host is not None and dynamic_widget_ids and ID_WIDGET_BASE <= cmd < ID_WIDGET_BASE + len(dynamic_widget_ids):
+            wid = dynamic_widget_ids[cmd - ID_WIDGET_BASE]
+            threading.Thread(target=widget_host.toggle_widget, args=(wid,), daemon=True).start()
         elif registered_widgets and ID_WIDGET_BASE <= cmd < ID_WIDGET_BASE + len(registered_widgets):
             widget = registered_widgets[cmd - ID_WIDGET_BASE]
             threading.Thread(target=widget_manager.toggle, args=(widget.widget_id,), daemon=True).start()

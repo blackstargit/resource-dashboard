@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Build the compiled Windows executable (Nuitka) and production Inno Setup installer.
 

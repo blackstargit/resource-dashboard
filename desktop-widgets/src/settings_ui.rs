@@ -15,13 +15,14 @@ use windows::Win32::UI::Controls::Dialogs::{
     ChooseColorW, CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, GetSystemMetrics, LoadCursorW,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowTextW, ShowWindow, BM_GETCHECK,
-    BM_SETCHECK, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
-    CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST, HMENU, IDC_ARROW, LBS_NOTIFY, LB_ADDSTRING,
-    LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
-    WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem,
+    GetSystemMetrics, LoadCursorW, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetWindowPos, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
+    BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL,
+    CBS_DROPDOWNLIST, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, LBS_NOTIFY, LB_ADDSTRING,
+    LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_NOSIZE,
+    SW_HIDE, SW_RESTORE, SW_SHOW, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 pub const SETTINGS_WINDOW_CLASS: PCWSTR = w!("ResourceDashboardWidgetSettings");
@@ -489,18 +490,15 @@ pub fn create_settings_window() -> Result<SettingsWindow> {
     }
 }
 
-pub fn show_settings(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: &[String], focus_id: &str) {
-    if !focus_id.is_empty() && state.widgets.contains_key(focus_id) {
-        sw.selected_widget_id = focus_id.to_string();
-    } else if sw.selected_widget_id.is_empty() || !state.widgets.contains_key(&sw.selected_widget_id) {
-        if let Some(first) = state.widgets.keys().next() {
-            sw.selected_widget_id = first.clone();
-        }
-    }
-    sync_controls(sw, state, interfaces);
+pub fn bring_settings_to_front(hwnd: HWND) {
     unsafe {
-        let _ = ShowWindow(sw.hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(sw.hwnd);
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        // Brief TOPMOST -> NOTOPMOST bounce guarantees the window rises above
+        // existing browsers/IDEs even when triggered from the tray process.
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
     }
 }
 

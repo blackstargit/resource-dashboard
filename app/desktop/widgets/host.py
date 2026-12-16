@@ -146,6 +146,21 @@ def _close_job_handle(job_handle: int | None) -> None:
         pass
 
 
+def _allow_set_foreground(pid: int) -> None:
+    """Permit the background `rd-widgets.exe` process to bring its Settings window to the front."""
+    if os.name != "nt" or pid <= 0:
+        return
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+        user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+        user32.AllowSetForegroundWindow(pid)
+    except Exception:
+        pass
+
+
 class RustWidgetHost:
     """Supervises the `rd-widgets.exe` process and routes telemetry & commands."""
 
@@ -184,6 +199,8 @@ class RustWidgetHost:
         self._stopping: bool = False
         self._restart_attempts: int = 0
         self._last_start_mono: float = 0.0
+        self._cached_interfaces: list[str] = []
+        self._interfaces_mono: float = 0.0
 
     def executable_path(self) -> Path | None:
         if self._explicit_exe is not None:
@@ -230,9 +247,10 @@ class RustWidgetHost:
     def set_widget_visible(self, widget_id: str, visible: bool) -> bool:
         updated = self.store.update_widget(widget_id, visible=bool(visible))
         with self._lock:
+            was_running = self._proc is not None and self._proc.poll() is None
             self._reconcile_unlocked()
-            if self._proc is not None and self._proc.poll() is None:
-                self._send_config_unlocked()
+            if was_running and self._proc is not None and self._proc.poll() is None:
+                self._send_config_unlocked(refresh_interfaces=False)
         return bool(updated["visible"])
 
     def open_settings(self, widget_id: str | None = None) -> bool:
@@ -241,10 +259,14 @@ class RustWidgetHost:
                 logger.warning("rd-widgets.exe not found; cannot open Widget Settings.")
                 return False
             self._settings_open = True
+            was_running = self._proc is not None and self._proc.poll() is None
             if not self._ensure_process_unlocked():
                 self._settings_open = False
                 return False
-            self._send_config_unlocked()
+            if self._proc is not None:
+                _allow_set_foreground(self._proc.pid)
+            if was_running:
+                self._send_config_unlocked(refresh_interfaces=True)
             self._send_unlocked({
                 "type": "cmd",
                 "action": "open_settings",
@@ -596,13 +618,16 @@ class RustWidgetHost:
                         pass
             _close_job_handle(job)
 
-    def _send_config_unlocked(self) -> None:
+    def _send_config_unlocked(self, *, refresh_interfaces: bool = False) -> None:
         state = self.store.snapshot()
-        interfaces = [item["name"] for item in list_network_interfaces()]
+        now = time.monotonic()
+        if refresh_interfaces or not self._cached_interfaces or (now - self._interfaces_mono) >= 30.0:
+            self._cached_interfaces = [item["name"] for item in list_network_interfaces()]
+            self._interfaces_mono = now
         self._send_unlocked({
             "type": "config",
             "state": state,
-            "interfaces": interfaces,
+            "interfaces": list(self._cached_interfaces),
         })
 
     def _send_unlocked(self, message: dict[str, Any]) -> None:

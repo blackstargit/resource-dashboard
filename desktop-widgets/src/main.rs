@@ -218,6 +218,9 @@ impl AppState {
     }
 
     fn pin_taskbar_widgets(&self) {
+        if window::is_any_popup_menu_open() {
+            return;
+        }
         for (wid, cfg) in &self.state.widgets {
             if cfg.visible && cfg.pin_above_taskbar {
                 if let Some(win) = self.windows.get(wid) {
@@ -244,24 +247,13 @@ impl AppState {
         send_outbound(&OutboundMessage::StateChanged { state: &self.state });
     }
 
-    fn open_settings(&mut self, focus_id: &str) {
-        if self.settings.is_none() {
-            if let Ok(sw) = settings_ui::create_settings_window() {
-                self.settings = Some(sw);
-            }
-        }
-        if let Some(sw) = self.settings.as_mut() {
-            settings_ui::show_settings(sw, &self.state, &self.interfaces, focus_id);
-        }
-    }
-
     fn refresh_settings_if_open(&mut self) {
         if let Some(sw) = self.settings.as_mut() {
             settings_ui::sync_controls(sw, &self.state, &self.interfaces);
         }
     }
 
-    fn handle_inbound(&mut self, msg: InboundMessage) -> bool {
+    fn handle_inbound(&mut self, msg: InboundMessage) -> (bool, Option<String>) {
         match msg {
             InboundMessage::Config { state, interfaces } => {
                 self.state = state;
@@ -316,7 +308,7 @@ impl AppState {
                 }
             }
             InboundMessage::Cmd { action, widget_id } => match action.as_str() {
-                "open_settings" => self.open_settings(&widget_id),
+                "open_settings" => return (false, Some(widget_id)),
                 "reset_positions" => {
                     for cfg in self.state.widgets.values_mut() {
                         cfg.x = -1;
@@ -325,11 +317,65 @@ impl AppState {
                     self.sync_all_widgets();
                     self.emit_state_now();
                 }
-                "quit" => return true,
+                "quit" => return (true, None),
                 _ => {}
             },
         }
-        false
+        (false, None)
+    }
+}
+
+/// Create (if needed), populate, and bring the native Widget Settings window to the front
+/// without holding `APP.borrow_mut()` across synchronous Win32 window creation / activation calls.
+fn open_settings_detached(focus_id: &str) {
+    let needs_create = APP.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|app| app.settings.is_none())
+            .unwrap_or(false)
+    });
+
+    if needs_create {
+        match settings_ui::create_settings_window() {
+            Ok(sw) => {
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        if app.settings.is_none() {
+                            app.settings = Some(sw);
+                        } else {
+                            sw.destroy();
+                        }
+                    } else {
+                        sw.destroy();
+                    }
+                });
+            }
+            Err(err) => {
+                eprintln!("Failed creating Widget Settings window: {err}");
+                return;
+            }
+        }
+    }
+
+    let hwnd_opt = APP.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let app = borrow.as_mut()?;
+        let sw = app.settings.as_mut()?;
+        if !focus_id.is_empty() && app.state.widgets.contains_key(focus_id) {
+            sw.selected_widget_id = focus_id.to_string();
+        } else if sw.selected_widget_id.is_empty()
+            || !app.state.widgets.contains_key(&sw.selected_widget_id)
+        {
+            if let Some(first) = app.state.widgets.keys().next() {
+                sw.selected_widget_id = first.clone();
+            }
+        }
+        settings_ui::sync_controls(sw, &app.state, &app.interfaces);
+        Some(sw.hwnd)
+    });
+
+    if let Some(hwnd) = hwnd_opt {
+        settings_ui::bring_settings_to_front(hwnd);
     }
 }
 
@@ -342,6 +388,7 @@ unsafe extern "system" fn ipc_wnd_proc(
     match msg {
         WM_APP_IPC => {
             let mut should_quit = false;
+            let mut open_settings_id: Option<String> = None;
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     let pending: Vec<InboundMessage> = {
@@ -349,13 +396,20 @@ unsafe extern "system" fn ipc_wnd_proc(
                         q.drain(..).collect()
                     };
                     for item in pending {
-                        if app.handle_inbound(item) {
+                        let (quit, focus) = app.handle_inbound(item);
+                        if focus.is_some() {
+                            open_settings_id = focus;
+                        }
+                        if quit {
                             should_quit = true;
                             break;
                         }
                     }
                 }
             });
+            if let Some(focus_id) = open_settings_id {
+                open_settings_detached(&focus_id);
+            }
             if should_quit {
                 PostQuitMessage(0);
             }
@@ -508,13 +562,13 @@ fn apply_context_menu_cmd(wid: &str, cmd: i32) {
         });
         return;
     }
+    if cmd == window::CMD_OPEN_SETTINGS {
+        open_settings_detached(wid);
+        return;
+    }
 
     APP.with(|cell| {
         if let Some(app) = cell.borrow_mut().as_mut() {
-            if cmd == window::CMD_OPEN_SETTINGS {
-                app.open_settings(wid);
-                return;
-            }
             if let Some(cfg) = app.state.widgets.get_mut(wid) {
                 match cmd {
                     window::CMD_SIZE_SMALL => cfg.size = "small".to_string(),

@@ -309,6 +309,27 @@ def run_tray(
     hicon, owns_icon = load_tray_icon(user32)
     taskbar_created_msg = user32.RegisterWindowMessageW("TaskbarCreated")
     hwnd_box: list[int] = []
+    startup_checked_box: list[bool] = [False]
+    menu_open_box: list[bool] = [False]
+
+    def _refresh_startup_async() -> None:
+        def _worker() -> None:
+            try:
+                startup_checked_box[0] = is_startup_enabled()
+            except Exception:
+                logger.debug("Background startup status check failed", exc_info=True)
+        threading.Thread(target=_worker, name="tray-startup-check", daemon=True).start()
+
+    def _toggle_startup_async(target_enabled: bool) -> None:
+        startup_checked_box[0] = target_enabled
+
+        def _worker() -> None:
+            try:
+                set_startup_enabled(target_enabled)
+                startup_checked_box[0] = is_startup_enabled()
+            except Exception:
+                logger.exception("Failed toggling Start with Windows")
+        threading.Thread(target=_worker, name="tray-startup-toggle", daemon=True).start()
 
     def _add_icon(hwnd: int) -> None:
         nid = _NOTIFYICONDATAW()
@@ -329,11 +350,15 @@ def run_tray(
         shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
 
     def _show_menu(hwnd: int) -> None:
+        if menu_open_box[0]:
+            return
+        menu_open_box[0] = True
         menu = user32.CreatePopupMenu()
         if not menu:
+            menu_open_box[0] = False
             return
         registered_widgets = widget_manager.widgets()
-        startup_checked = is_startup_enabled()
+        startup_checked = startup_checked_box[0]
         try:
             user32.AppendMenuW(menu, MF_STRING, ID_OPEN, "Open Dashboard")
             user32.SetMenuDefaultItem(menu, ID_OPEN, False)
@@ -345,9 +370,12 @@ def run_tray(
             )
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             if registered_widgets:
+                host_ready = widget_host is None or widget_host.is_available()
+                action_flags = MF_STRING if host_ready else (MF_STRING | MF_GRAYED)
+                if widget_host is not None:
+                    user32.AppendMenuW(menu, action_flags, ID_WIDGET_SETTINGS, "Widget Settings...")
                 submenu = user32.CreatePopupMenu()
                 if submenu:
-                    host_ready = widget_host is None or widget_host.is_available()
                     for idx, widget in enumerate(registered_widgets):
                         try:
                             checked = bool(widget.is_visible())
@@ -362,12 +390,10 @@ def run_tray(
                         user32.AppendMenuW(submenu, flags, ID_WIDGET_BASE + idx, widget.label)
                     if widget_host is not None:
                         user32.AppendMenuW(submenu, MF_SEPARATOR, 0, None)
-                        action_flags = MF_STRING if host_ready else (MF_STRING | MF_GRAYED)
-                        user32.AppendMenuW(submenu, action_flags, ID_WIDGET_SETTINGS, "Widget Settings...")
                         user32.AppendMenuW(submenu, action_flags, ID_WIDGET_HIDE_ALL, "Hide All Widgets")
                         user32.AppendMenuW(submenu, action_flags, ID_WIDGET_RESET_POS, "Reset Widget Positions")
                     user32.AppendMenuW(menu, MF_POPUP, submenu, "Widgets")
-                    user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+                user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             startup_flags = MF_STRING | (MF_CHECKED if startup_checked else 0)
             user32.AppendMenuW(menu, startup_flags, ID_STARTUP, "Start with Windows")
             user32.AppendMenuW(menu, MF_STRING, ID_RESTART, "Restart Server")
@@ -392,15 +418,12 @@ def run_tray(
             user32.PostMessageW(hwnd, 0, 0, 0)
         finally:
             user32.DestroyMenu(menu)
+            menu_open_box[0] = False
 
         if cmd == ID_OPEN:
             webbrowser.open(dashboard_url())
         elif cmd == ID_STARTUP:
-            threading.Thread(
-                target=set_startup_enabled,
-                args=(not startup_checked,),
-                daemon=True,
-            ).start()
+            _toggle_startup_async(not startup_checked)
         elif cmd == ID_RESTART:
             threading.Thread(target=controller.restart, daemon=True).start()
         elif cmd == ID_LOG:
@@ -465,6 +488,7 @@ def run_tray(
     hwnd_box.append(hwnd)
 
     _add_icon(hwnd)
+    _refresh_startup_async()
     controller.start()
 
     if open_browser:

@@ -60,20 +60,20 @@ Windows deployment supports three standalone paths — pick the one that matches
 Builds a compiled native x64 executable via **Nuitka** (`--standalone`, no Python source code shipped) packaged inside a production **Inno Setup 6** installer (`dist\ResourceDashboard-Setup-<version>.exe`). Target PCs need **no Python, Node, uv, or git**.
 
 **One-time build PC prerequisites:**
-- Python 3.12+ with [uv](https://docs.astral.sh/uv/getting-started/installation/), Node 22+ with pnpm (`corepack enable`).
-- [Inno Setup 6](https://jrsoftware.org/isinfo.php): `winget install JRSoftware.InnoSetup` (Nuitka automatically downloads portable MinGW64 on first compile).
+- Python 3.12+ with [uv](https://docs.astral.sh/uv/getting-started/installation/), Node 22+ with pnpm (`corepack enable`), and Rust (`cargo`) for the native Direct2D desktop widgets (`rd-widgets.exe`).
+- [Inno Setup 6](https://jrsoftware.org/isinfo.php): `winget install JRSoftware.InnoSetup` (Nuitka uses MSVC if installed or automatically downloads portable MinGW64 on first compile).
 
-**Build the installer:**
+**Build the installer (from Git Bash):**
 
-```powershell
-.\deploy\windows\build-installer.ps1
-# Useful flags: -SkipFrontend (reuse frontend/dist), -SkipInstaller (Nuitka .exe only), -Clean
+```bash
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./deploy/windows/build-installer.ps1
+# Useful flags: -SkipFrontend (reuse frontend/dist), -SkipWidgets (skip rd-widgets.exe), -SkipInstaller (binaries only), -Clean
 ```
 
 **Install & Upgrade on any Windows PC:**
 - **First install:** Run `ResourceDashboard-Setup-<version>.exe`. Setup asks for UAC once, installs compiled binaries to `C:\Program Files\ResourceDashboard`, walks through an **Account & Port Setup** page (seeding the PBKDF2 verifier straight into SQLite — no plaintext password is ever saved on disk), registers an elevated `ResourceDashboard-GUI` AtLogOn task (auto-starts silently in the system tray with no UAC prompt), and launches the dashboard.
-- **Data & logs:** Stored privately per user in `%LOCALAPPDATA%\ResourceDashboard\` (`config.env`, `data\dashboard.db`, `data\dashboard.log`) with a 1-year session TTL (`SESSION_TTL_SECONDS=31536000`).
-- **Tray menu:** Double-click to open the dashboard; right-click for live status + version, **Start with Windows** toggle, **Restart Server**, **Open Log File**, and **Quit**.
+- **Data & logs:** Stored privately per user in `%LOCALAPPDATA%\ResourceDashboard\` (`config.env`, `widgets.json`, `data\dashboard.db`, `data\dashboard.log`) with a 1-year session TTL (`SESSION_TTL_SECONDS=31536000`).
+- **Tray menu & Desktop Widgets:** Double-click to open the dashboard; right-click for live status + version, **Widgets** submenu (toggle desktop widgets like the taskbar-draggable **Net Speed Pill**, open the native Windows **Widget Settings...** dialog for colors/0%–100% transparency/NIC selection, **Hide All**, **Reset Positions**), **Start with Windows** toggle, **Restart Server**, **Open Log File**, and **Quit**.
 - **Upgrading:** Bump `version` in `pyproject.toml`, rebuild, and run the newer `ResourceDashboard-Setup-<new-version>.exe`. It automatically detects the existing install, gracefully shuts down the running tray (`--quit`), replaces old binaries, skips account setup (preserving history, sessions, and `config.env`), and relaunches. Supports silent upgrades via `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
 - **Uninstalling:** Standard Windows **Installed Apps** entry stops the tray, removes the startup task and binaries, and prompts whether to keep (default) or delete `%LOCALAPPDATA%\ResourceDashboard`.
 

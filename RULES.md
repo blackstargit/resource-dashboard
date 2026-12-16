@@ -40,6 +40,15 @@ re-propose"), don't reopen it without new evidence — re-arguing wastes the
 user's time. When presenting a trade-off, give concrete numbers and absolute
 wall-clock times, not just percentages.
 
+### Shell on Windows
+
+The user runs **Git Bash** on Windows (not PowerShell or CMD). Always format
+commands handed to the user for Git Bash: use forward-slash paths, invoke `.ps1`
+scripts via `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ...`, and
+prefix `MSYS_NO_PATHCONV=1` whenever passing `/`-prefixed flags to Windows
+binaries (e.g. `ISCC.exe /D...`, `schtasks /TN ...`) so MSYS2 does not rewrite
+them into filesystem paths.
+
 ---
 
 ## Hard limits

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Build the compiled Windows executable (Nuitka) and production Inno Setup installer.
 
@@ -7,7 +7,8 @@
       1. Builds the React frontend (frontend/dist) via pnpm (unless -SkipFrontend).
       2. Generates build/windows/app.ico from frontend/dist/favicon.png.
       3. Compiles tray.py + app/ into native x64 code via Nuitka (--standalone).
-      4. Packages the compiled bundle into dist/ResourceDashboard-Setup-<version>.exe
+      4. Compiles desktop-widgets/ into native Direct2D rd-widgets.exe via Cargo (unless -SkipWidgets).
+      5. Packages the compiled bundle into dist/ResourceDashboard-Setup-<version>.exe
          via Inno Setup 6 (unless -SkipInstaller).
 
     One-time build PC prerequisites:
@@ -23,6 +24,7 @@
 [CmdletBinding()]
 param(
     [switch]$SkipFrontend,
+    [switch]$SkipWidgets,
     [switch]$SkipInstaller,
     [switch]$Clean,
     [string]$Version = "",
@@ -191,14 +193,30 @@ if (-not (Test-Path $CompiledExe)) {
 }
 Write-Host "    Compiled bundle ready: $CompiledDistDir"
 
-# ── 4. Inno Setup installer ──────────────────────────────────────────────────
+# ── 4. Native Rust Desktop Widgets (rd-widgets.exe) ──────────────────────────
+$WidgetsManifest = Join-Path $RepoRoot "desktop-widgets\Cargo.toml"
+if (-not $SkipWidgets -and (Test-Path $WidgetsManifest)) {
+    Write-Host "==> Stage 4/5: Compiling native Direct2D widgets (rd-widgets.exe) with Cargo..."
+    & cargo build --release --manifest-path $WidgetsManifest
+    Assert-LastExitCode "Cargo build (rd-widgets)"
+    $BuiltWidgetsExe = Join-Path $RepoRoot "desktop-widgets\target\release\rd-widgets.exe"
+    if (-not (Test-Path $BuiltWidgetsExe)) {
+        throw "Expected compiled widgets binary not found at '$BuiltWidgetsExe'."
+    }
+    Copy-Item -Path $BuiltWidgetsExe -Destination (Join-Path $CompiledDistDir "rd-widgets.exe") -Force
+    Write-Host "    Bundled rd-widgets.exe into $CompiledDistDir"
+} else {
+    Write-Host "==> Stage 4/5: Skipped rd-widgets.exe build."
+}
+
+# ── 5. Inno Setup installer ──────────────────────────────────────────────────
 if ($SkipInstaller) {
-    Write-Host "==> Stage 4/4: Skipped Inno Setup (-SkipInstaller)."
+    Write-Host "==> Stage 5/5: Skipped Inno Setup (-SkipInstaller)."
     Write-Host "Done. Compiled executable: $CompiledExe"
     exit 0
 }
 
-Write-Host "==> Stage 4/4: Packaging Windows installer with Inno Setup..."
+Write-Host "==> Stage 5/5: Packaging Windows installer with Inno Setup..."
 & $IsccExe `
     "/DAppVersion=$AppVersion" `
     "/DAppVersionNumeric=$VersionNumeric" `

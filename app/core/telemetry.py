@@ -10,7 +10,7 @@ On-demand callers (`get_snapshot`) reuse the latest cached snapshot when fresh.
 import queue
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 import uuid
 
 from app.collectors.registry import CollectorRegistry, build_default_registry
@@ -35,9 +35,11 @@ class Subscription:
         sub_id: str,
         interval: float,
         callback: Callable[[dict[str, Any]], None] | None = None,
+        topics: frozenset[str] | None = None,
     ) -> None:
         self.id: str = sub_id
         self.interval: float = interval
+        self.topics: frozenset[str] | None = topics
         self.last_sent: float | None = None
         self._callback: Callable[[dict[str, Any]], None] | None = callback
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=1)
@@ -143,6 +145,15 @@ class TelemetryHub:
         with self._collect_lock:
             return self._collect_unlocked()
 
+    def _collect_subset_and_store(self, topics: Iterable[str]) -> dict[str, Any]:
+        with self._collect_lock:
+            partial: dict[str, Any] = {
+                **self.registry.collect_subset(topics),
+                "node_id": self.node_id,
+                "timestamp": time.time(),
+            }
+            return partial
+
     def get_snapshot(self, max_age: float = 1.0) -> dict[str, Any]:
         """Return a recent cached snapshot or collect a fresh one."""
         if max_age > 0:
@@ -167,14 +178,21 @@ class TelemetryHub:
         self,
         interval: float = DEFAULT_INTERVAL,
         callback: Callable[[dict[str, Any]], None] | None = None,
+        topics: Iterable[str] | None = None,
     ) -> Subscription:
-        """Register a subscriber, starting the producer thread if needed."""
+        """Register a subscriber, starting the producer thread if needed.
+
+        Pass `topics` (e.g. `{"network"}` or `{"cpu", "ram"}`) to avoid polling
+        unrelated collectors when only lightweight desktop widgets are active.
+        """
         raw = DEFAULT_INTERVAL if interval is None else float(interval)
         clamped = max(MIN_INTERVAL, min(MAX_INTERVAL, raw))
+        topic_set = frozenset(topics) if topics is not None else None
         sub = Subscription(
             sub_id=uuid.uuid4().hex,
             interval=clamped,
             callback=callback,
+            topics=topic_set,
         )
 
         with self._cond:
@@ -261,7 +279,15 @@ class TelemetryHub:
                         continue
 
                 # Collect outside `_sub_lock` so subscribe/unsubscribe never block.
-                snapshot = self._collect_and_store()
+                needs_all = any(sub.topics is None for sub in due_subs)
+                wanted: set[str] = set()
+                if needs_all:
+                    snapshot = self._collect_and_store()
+                else:
+                    for sub in due_subs:
+                        if sub.topics:
+                            wanted.update(sub.topics)
+                    snapshot = self._collect_subset_and_store(wanted)
                 delivered_mono = time.monotonic()
 
                 with self._cond:
@@ -270,8 +296,14 @@ class TelemetryHub:
                     active_due = [
                         sub
                         for sub in self._subs.values()
-                        if sub.last_sent is None
-                        or (delivered_mono - sub.last_sent) >= (sub.interval - _DELIVERY_TOLERANCE)
+                        if (
+                            sub.last_sent is None
+                            or (delivered_mono - sub.last_sent) >= (sub.interval - _DELIVERY_TOLERANCE)
+                        )
+                        and (
+                            needs_all
+                            or (sub.topics is not None and sub.topics.issubset(wanted))
+                        )
                     ]
                     for sub in active_due:
                         sub.last_sent = delivered_mono
@@ -279,7 +311,16 @@ class TelemetryHub:
                 for sub in active_due:
                     if sub.closed:
                         continue
-                    payload = dict(snapshot)
+                    if sub.topics is None:
+                        payload = dict(snapshot)
+                    else:
+                        payload = {
+                            "node_id": snapshot["node_id"],
+                            "timestamp": snapshot["timestamp"],
+                        }
+                        for key in sub.topics:
+                            if key in snapshot:
+                                payload[key] = snapshot[key]
                     if sub._callback is not None:
                         try:
                             sub._callback(payload)

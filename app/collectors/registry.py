@@ -6,7 +6,7 @@ Thread-safe registry for resource collectors and capability discovery.
 from dataclasses import dataclass
 import os
 import threading
-from typing import Any, Callable, get_origin
+from typing import Any, Callable, Iterable, get_origin
 
 from app.collectors import cpu as cpu_collector
 from app.collectors import disk as disk_collector
@@ -108,7 +108,16 @@ class CollectorRegistry:
         """
         with self._lock:
             specs = list(self._specs.values())
+        return self._collect_specs(specs)
 
+    def collect_subset(self, names: Iterable[str]) -> dict[str, Any]:
+        """Collect only the requested registered collectors by name."""
+        wanted = set(names)
+        with self._lock:
+            specs = [spec for name, spec in self._specs.items() if name in wanted]
+        return self._collect_specs(specs)
+
+    def _collect_specs(self, specs: list[CollectorSpec]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for spec in specs:
             try:

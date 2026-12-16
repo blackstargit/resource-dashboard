@@ -27,7 +27,7 @@ from app.core.config import APP_DIR, APP_VERSION, DEFAULT_LOG_FILE, LOG_FILE, PO
 from app.core.logging import get_log_file, get_logger, setup_logging
 from app.desktop.server import ServerController, dashboard_url
 from app.desktop.startup import is_startup_enabled, set_startup_enabled
-from app.desktop.widgets import DesktopWidget, WidgetManager
+from app.desktop.widgets import DesktopWidget, RustWidgetHost, WidgetManager
 
 logger = get_logger("desktop.tray")
 
@@ -53,6 +53,7 @@ NIF_TIP = 0x00000004
 MF_STRING = 0x00000000
 MF_GRAYED = 0x00000001
 MF_CHECKED = 0x00000008
+MF_POPUP = 0x00000010
 MF_SEPARATOR = 0x00000800
 TPM_RIGHTBUTTON = 0x0002
 TPM_NONOTIFY = 0x0080
@@ -71,6 +72,9 @@ ID_RESTART = 1003
 ID_LOG = 1004
 ID_QUIT = 1005
 ID_STARTUP = 1006
+ID_WIDGET_SETTINGS = 1007
+ID_WIDGET_HIDE_ALL = 1008
+ID_WIDGET_RESET_POS = 1009
 ID_WIDGET_BASE = 2000
 
 LRESULT = ctypes.c_ssize_t
@@ -206,7 +210,10 @@ def load_tray_icon(user32) -> tuple[int, bool]:
     return user32.LoadIconW(None, ctypes.c_void_p(IDI_APPLICATION)), False
 
 
-def quit_running_tray(timeout: float = 8.0) -> bool:
+def quit_running_tray(
+    timeout: float = 8.0,
+    window_class: str = TRAY_WINDOW_CLASS,
+) -> bool:
     """
     Ask any running Resource Dashboard tray window to exit cleanly via WM_CLOSE
     and wait up to `timeout` seconds for the owning process(es) to terminate.
@@ -220,7 +227,7 @@ def quit_running_tray(timeout: float = 8.0) -> bool:
     hwnds: list[int] = []
     after = None
     while True:
-        hwnd = user32.FindWindowExW(None, after, TRAY_WINDOW_CLASS, None)
+        hwnd = user32.FindWindowExW(None, after, window_class, None)
         if not hwnd:
             break
         hwnds.append(hwnd)
@@ -255,10 +262,10 @@ def quit_running_tray(timeout: float = 8.0) -> bool:
 
     if not handles:
         while time.monotonic() < deadline:
-            if not user32.FindWindowExW(None, None, TRAY_WINDOW_CLASS, None):
+            if not user32.FindWindowExW(None, None, window_class, None):
                 return True
             time.sleep(0.1)
-        return not bool(user32.FindWindowExW(None, None, TRAY_WINDOW_CLASS, None))
+        return not bool(user32.FindWindowExW(None, None, window_class, None))
 
     return all_exited
 
@@ -285,8 +292,14 @@ def run_tray(
         return 0
 
     widget_manager = WidgetManager()
-    for widget in widgets or []:
-        widget_manager.register(widget)
+    widget_host: RustWidgetHost | None = None
+    if widgets is None:
+        widget_host = RustWidgetHost(on_open_dashboard=lambda: webbrowser.open(dashboard_url()))
+        for widget in widget_host.make_widgets():
+            widget_manager.register(widget)
+    else:
+        for widget in widgets:
+            widget_manager.register(widget)
 
     controller = ServerController(
         profile="desktop",
@@ -332,17 +345,29 @@ def run_tray(
             )
             user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             if registered_widgets:
-                for idx, widget in enumerate(registered_widgets):
-                    try:
-                        checked = bool(widget.is_visible())
-                    except Exception:
-                        logger.exception(
-                            "Failed to query visibility for widget %r", widget.widget_id
-                        )
-                        checked = False
-                    flags = MF_STRING | (MF_CHECKED if checked else 0)
-                    user32.AppendMenuW(menu, flags, ID_WIDGET_BASE + idx, widget.label)
-                user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
+                submenu = user32.CreatePopupMenu()
+                if submenu:
+                    host_ready = widget_host is None or widget_host.is_available()
+                    for idx, widget in enumerate(registered_widgets):
+                        try:
+                            checked = bool(widget.is_visible())
+                        except Exception:
+                            logger.exception(
+                                "Failed to query visibility for widget %r", widget.widget_id
+                            )
+                            checked = False
+                        flags = MF_STRING | (MF_CHECKED if checked else 0)
+                        if not host_ready:
+                            flags |= MF_GRAYED
+                        user32.AppendMenuW(submenu, flags, ID_WIDGET_BASE + idx, widget.label)
+                    if widget_host is not None:
+                        user32.AppendMenuW(submenu, MF_SEPARATOR, 0, None)
+                        action_flags = MF_STRING if host_ready else (MF_STRING | MF_GRAYED)
+                        user32.AppendMenuW(submenu, action_flags, ID_WIDGET_SETTINGS, "Widget Settings...")
+                        user32.AppendMenuW(submenu, action_flags, ID_WIDGET_HIDE_ALL, "Hide All Widgets")
+                        user32.AppendMenuW(submenu, action_flags, ID_WIDGET_RESET_POS, "Reset Widget Positions")
+                    user32.AppendMenuW(menu, MF_POPUP, submenu, "Widgets")
+                    user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
             startup_flags = MF_STRING | (MF_CHECKED if startup_checked else 0)
             user32.AppendMenuW(menu, startup_flags, ID_STARTUP, "Start with Windows")
             user32.AppendMenuW(menu, MF_STRING, ID_RESTART, "Restart Server")
@@ -384,9 +409,15 @@ def run_tray(
                 os.startfile(log_path)
         elif cmd == ID_QUIT:
             user32.DestroyWindow(hwnd)
+        elif cmd == ID_WIDGET_SETTINGS and widget_host is not None:
+            threading.Thread(target=widget_host.open_settings, daemon=True).start()
+        elif cmd == ID_WIDGET_HIDE_ALL and widget_host is not None:
+            threading.Thread(target=widget_host.hide_all, daemon=True).start()
+        elif cmd == ID_WIDGET_RESET_POS and widget_host is not None:
+            threading.Thread(target=widget_host.reset_positions, daemon=True).start()
         elif registered_widgets and ID_WIDGET_BASE <= cmd < ID_WIDGET_BASE + len(registered_widgets):
             widget = registered_widgets[cmd - ID_WIDGET_BASE]
-            widget_manager.toggle(widget.widget_id)
+            threading.Thread(target=widget_manager.toggle, args=(widget.widget_id,), daemon=True).start()
 
     def _wnd_proc(hwnd, msg, wparam, lparam):
         if msg == WM_TRAY:

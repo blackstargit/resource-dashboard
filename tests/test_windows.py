@@ -593,7 +593,7 @@ def test_startup_xml_parsing_and_quit_noop():
     assert _parse_task_enabled_from_xml(xml_enabled) is True
     assert _parse_task_enabled_from_xml(xml_disabled) is False
     assert _parse_task_enabled_from_xml(xml_default) is True
-    assert quit_running_tray(timeout=1.0) is True
+    assert quit_running_tray(timeout=0.5, window_class="ResourceDashboardTestNonexistent") is True
 
 
 def test_make_icon_png_to_ico():
@@ -619,6 +619,140 @@ def test_make_icon_png_to_ico():
     w, h, _c, _r, planes, bpp, size, offset = struct.unpack("<BBBBHHII", raw[6:22])
     assert (w, h, planes, bpp, size, offset) == (32, 32, 1, 32, len(fake_png), 22)
     assert raw[offset:] == fake_png
+
+
+def test_network_interface_filtering():
+    from types import SimpleNamespace
+    from app.collectors import network as net_mod
+
+    assert net_mod.is_virtual_interface("Loopback Pseudo-Interface 1")
+    assert net_mod.is_virtual_interface("vEthernet (WSL)")
+    assert net_mod.is_virtual_interface("Tailscale")
+    assert net_mod.is_virtual_interface("lo")
+    assert not net_mod.is_virtual_interface("Ethernet")
+    assert not net_mod.is_virtual_interface("Wi-Fi")
+
+    pernic = {
+        "Ethernet": SimpleNamespace(bytes_recv=1000, bytes_sent=500),
+        "Tailscale": SimpleNamespace(bytes_recv=900, bytes_sent=400),
+        "Loopback Pseudo-Interface 1": SimpleNamespace(bytes_recv=700, bytes_sent=700),
+    }
+    stats = {
+        "Ethernet": SimpleNamespace(isup=True, speed=1000),
+        "Tailscale": SimpleNamespace(isup=True, speed=1000),
+        "Loopback Pseudo-Interface 1": SimpleNamespace(isup=True, speed=0),
+    }
+    # Auto ignores virtual & loopback adapters (no VPN double-counting)
+    assert net_mod._select_counters(pernic, stats, "auto") == (1000, 500)
+    # All sums non-loopback adapters
+    assert net_mod._select_counters(pernic, stats, "all") == (1900, 900)
+    # Explicit interface picks only that adapter
+    assert net_mod._select_counters(pernic, stats, "Tailscale") == (900, 400)
+    # Fallback when only virtual NICs exist (e.g. minimal container)
+    only_virt = {"veth0": SimpleNamespace(bytes_recv=300, bytes_sent=100), "lo": SimpleNamespace(bytes_recv=50, bytes_sent=50)}
+    assert net_mod._select_counters(only_virt, {}, "auto") == (300, 100)
+
+
+def test_telemetry_hub_topic_scoped():
+    from app.collectors.registry import CollectorRegistry, CollectorSpec
+    from app.core.telemetry import TelemetryHub
+
+    calls = {"net": 0, "gpu": 0}
+
+    def _net():
+        calls["net"] += 1
+        return {"rx_bytes_s": 123, "tx_bytes_s": 45}
+
+    def _gpu():
+        calls["gpu"] += 1
+        return [{"gpu_id": 0, "load_percent": 10}]
+
+    reg = CollectorRegistry()
+    reg.register(CollectorSpec(name="network", collect=_net, available=lambda: True))
+    reg.register(CollectorSpec(name="gpus", collect=_gpu, available=lambda: True))
+
+    hub = TelemetryHub(registry=reg, node_id="topic-node")
+    sub = hub.subscribe(interval=0.25, topics={"network"})
+    try:
+        snap = sub.get(timeout=2.0)
+        assert snap is not None
+        assert "network" in snap
+        assert "gpus" not in snap
+        assert calls["net"] >= 1
+        assert calls["gpu"] == 0, f"unrelated gpu collector should not run: {calls}"
+    finally:
+        hub.unsubscribe(sub)
+        hub.stop()
+
+
+def test_widget_config_store_and_host_lifecycle():
+    from app.collectors.registry import CollectorRegistry, CollectorSpec
+    from app.core.telemetry import TelemetryHub
+    from app.desktop.widgets import RustWidgetHost, WidgetConfigStore, find_widgets_executable
+
+    tmp_dir = Path(tempfile.mkdtemp())
+    store = WidgetConfigStore(path=tmp_dir / "widgets.json")
+    net_cfg = store.get_widget("net_speed")
+    assert net_cfg is not None and net_cfg["visible"] is False
+
+    # Sanitization clamps opacity/font and rejects malformed hex
+    updated = store.update_widget(
+        "net_speed",
+        visible=True,
+        bg_opacity=0,
+        bg_color="not-a-color",
+        text_color="#112233",
+        font_scale=5.0,
+    )
+    assert updated["visible"] is True
+    assert updated["bg_opacity"] == 0
+    assert updated["bg_color"] == "#0F172A"
+    assert updated["text_color"] == "#112233"
+    assert updated["font_scale"] == 2.0
+
+    # Reload from disk preserves settings
+    reloaded = WidgetConfigStore(path=tmp_dir / "widgets.json")
+    assert reloaded.get_widget("net_speed")["bg_opacity"] == 0
+    assert reloaded.get_widget("net_speed")["text_color"] == "#112233"
+
+    reloaded.hide_all()
+    assert reloaded.get_widget("net_speed")["visible"] is False
+    reloaded.reset_positions()
+    assert reloaded.get_widget("net_speed")["x"] == -1
+
+    # Exercise live rd-widgets.exe IPC if the Rust binary has been compiled locally.
+    exe = find_widgets_executable()
+    if os.name == "nt" and exe is not None:
+        reg = CollectorRegistry()
+        reg.register(
+            CollectorSpec(
+                name="network",
+                collect=lambda: {"rx_bytes_s": 4096, "tx_bytes_s": 1024, "rx_total_gb": 0.1, "tx_total_gb": 0.1},
+                available=lambda: True,
+            )
+        )
+        hub = TelemetryHub(registry=reg, node_id="widget-test")
+        host = RustWidgetHost(store=reloaded, exe_path=exe)
+        try:
+            host.attach_hub(hub)
+            # Zero idle: hidden widgets must not spawn rd-widgets.exe or subscribe
+            assert host._proc is None
+            assert hub.subscriber_count() == 0
+
+            # Show widget -> spawns rd-widgets.exe and subscribes to network only
+            host.set_widget_visible("net_speed", True)
+            assert host._proc is not None and host._proc.poll() is None
+            assert hub.subscriber_count() == 1
+            time.sleep(0.4)
+            assert host._proc is not None and host._proc.poll() is None
+
+            # Hide widget -> shuts down rd-widgets.exe and unsubscribes cleanly
+            host.set_widget_visible("net_speed", False)
+            assert host._proc is None
+            assert hub.subscriber_count() == 0
+        finally:
+            host.detach_hub()
+            hub.stop()
 
 
 if __name__ == "__main__":

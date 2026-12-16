@@ -1,11 +1,14 @@
 #![windows_subsystem = "windows"]
 
 mod format;
+mod fps_etw;
 mod protocol;
 mod renderer;
 mod settings_ui;
 mod widgets;
 mod window;
+
+use fps_etw::FpsMonitor;
 
 use protocol::{send_outbound, InboundMessage, OutboundMessage, TelemetrySnapshot, WidgetsState};
 use renderer::D2DRenderer;
@@ -34,6 +37,7 @@ const MSG_WINDOW_CLASS: PCWSTR = w!("ResourceDashboardWidgetIpc");
 const WM_APP_IPC: u32 = WM_APP + 1;
 const TIMER_TASKBAR_PIN: usize = 1;
 const TIMER_PERSIST_DEBOUNCE: usize = 2;
+const TIMER_FPS_TICK: usize = 3;
 
 struct AppState {
     msg_hwnd: HWND,
@@ -41,6 +45,8 @@ struct AppState {
     state: WidgetsState,
     interfaces: Vec<String>,
     telemetry: TelemetrySnapshot,
+    fps_monitor: FpsMonitor,
+    fps_timer_active: bool,
     windows: HashMap<String, WidgetWindow>,
     hwnd_to_id: HashMap<isize, String>,
     settings: Option<SettingsWindow>,
@@ -65,6 +71,52 @@ impl AppState {
         let ids: Vec<String> = self.state.widgets.keys().cloned().collect();
         for wid in ids {
             self.sync_widget(&wid);
+        }
+        self.reconcile_fps_monitor();
+    }
+
+    fn needs_fps(&self) -> bool {
+        self.state.widgets.values().any(|cfg| {
+            cfg.visible
+                && (cfg.kind == "fps_badge"
+                    || (cfg.kind == "system_hud" && cfg.opt_bool("show_fps", false)))
+        })
+    }
+
+    fn reconcile_fps_monitor(&mut self) {
+        if self.needs_fps() {
+            self.fps_monitor.ensure_running();
+            if !self.fps_timer_active {
+                unsafe {
+                    SetTimer(self.msg_hwnd, TIMER_FPS_TICK, 250, None);
+                }
+                self.fps_timer_active = true;
+            }
+            self.telemetry.fps = Some(self.fps_monitor.sample());
+        } else {
+            if self.fps_timer_active {
+                unsafe {
+                    let _ = KillTimer(self.msg_hwnd, TIMER_FPS_TICK);
+                }
+                self.fps_timer_active = false;
+            }
+            self.fps_monitor.stop();
+            self.telemetry.fps = None;
+        }
+    }
+
+    fn tick_fps(&mut self) {
+        if !self.needs_fps() {
+            self.reconcile_fps_monitor();
+            return;
+        }
+        self.telemetry.fps = Some(self.fps_monitor.sample());
+        for wid in ["fps_badge", "system_hud"] {
+            if let Some(cfg) = self.state.widgets.get(wid) {
+                if cfg.visible && (wid == "fps_badge" || cfg.opt_bool("show_fps", false)) {
+                    self.paint_widget(wid);
+                }
+            }
         }
     }
 
@@ -307,6 +359,8 @@ unsafe extern "system" fn ipc_wnd_proc(
                         app.pin_taskbar_widgets();
                     } else if timer_id == TIMER_PERSIST_DEBOUNCE && app.dirty {
                         app.emit_state_now();
+                    } else if timer_id == TIMER_FPS_TICK {
+                        app.tick_fps();
                     }
                 }
             });
@@ -482,6 +536,7 @@ fn apply_context_menu_cmd(wid: &str, cmd: i32) {
                 }
             }
             app.sync_widget(wid);
+            app.reconcile_fps_monitor();
             app.refresh_settings_if_open();
             app.emit_state_now();
         }
@@ -685,7 +740,7 @@ unsafe extern "system" fn settings_wnd_proc(
                                         .to_string();
                                         changed = true;
                                     }
-                                    "net_speed" | "cpu_ram_pill" | "gpu_pill" | "cpu_cores" => {
+                                    "net_speed" | "cpu_ram_pill" | "gpu_pill" | "cpu_cores" | "fps_badge" => {
                                         cfg.layout = if idx == 1 {
                                             "stacked"
                                         } else {
@@ -816,6 +871,12 @@ unsafe extern "system" fn settings_wnd_proc(
                                 changed = true;
                             }
                         }
+                        settings_ui::ID_CHK_HUD_FPS => {
+                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
+                                cfg.set_opt("show_fps", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
+                                changed = true;
+                            }
+                        }
                         settings_ui::ID_CHK_HUD_BARS => {
                             if let Some(cfg) = app.state.widgets.get_mut(&wid) {
                                 cfg.set_opt("show_bars", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
@@ -845,6 +906,7 @@ unsafe extern "system" fn settings_wnd_proc(
 
                     if changed {
                         app.sync_widget(&wid);
+                        app.reconcile_fps_monitor();
                         app.refresh_settings_if_open();
                         app.emit_state_now();
                     }
@@ -927,6 +989,8 @@ fn main() {
             },
             interfaces: Vec::new(),
             telemetry: TelemetrySnapshot::default(),
+            fps_monitor: FpsMonitor::new(),
+            fps_timer_active: false,
             windows: HashMap::new(),
             hwnd_to_id: HashMap::new(),
             settings: None,
@@ -996,10 +1060,12 @@ fn main() {
 
         let _ = KillTimer(msg_hwnd, TIMER_TASKBAR_PIN);
         let _ = KillTimer(msg_hwnd, TIMER_PERSIST_DEBOUNCE);
+        let _ = KillTimer(msg_hwnd, TIMER_FPS_TICK);
     }
 
     APP.with(|cell| {
-        if let Some(app) = cell.borrow_mut().take() {
+        if let Some(mut app) = cell.borrow_mut().take() {
+            app.fps_monitor.stop();
             for win in app.windows.values() {
                 win.destroy();
             }

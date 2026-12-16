@@ -865,6 +865,40 @@ def test_phase3_component_widgets_schema_and_live_ipc():
             hub.stop()
 
 
+def test_phase4_fps_badge_zero_python_polling_and_live_ipc():
+    from app.collectors.registry import CollectorRegistry, CollectorSpec
+    from app.core.telemetry import TelemetryHub
+    from app.desktop.widgets import RustWidgetHost, WidgetConfigStore, find_widgets_executable
+    from app.desktop.widgets.store import topics_for_widget
+
+    tmp_dir = Path(tempfile.mkdtemp())
+    store = WidgetConfigStore(path=tmp_dir / "widgets.json")
+    fps_cfg = store.get_widget("fps_badge")
+    assert fps_cfg is not None
+    assert fps_cfg["bg_opacity"] == 0
+    assert topics_for_widget(fps_cfg) == frozenset()
+
+    exe = find_widgets_executable()
+    if os.name == "nt" and exe is not None:
+        reg = CollectorRegistry()
+        reg.register(CollectorSpec(name="cpu", collect=lambda: {"percent": 10.0}, available=lambda: True))
+        hub = TelemetryHub(registry=reg, node_id="fps-test")
+        host = RustWidgetHost(store=store, exe_path=exe)
+        try:
+            host.attach_hub(hub)
+            host.set_widget_visible("fps_badge", True)
+            assert host._proc is not None and host._proc.poll() is None
+            # FPS is traced natively in Rust via ETW -> zero TelemetryHub subscription needed
+            assert hub.subscriber_count() == 0
+            time.sleep(0.4)
+            assert host._proc is not None and host._proc.poll() is None
+            host.set_widget_visible("fps_badge", False)
+            assert host._proc is None
+        finally:
+            host.detach_hub()
+            hub.stop()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

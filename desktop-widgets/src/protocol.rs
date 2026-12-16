@@ -257,6 +257,23 @@ pub struct ProcessEntry {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[allow(dead_code)]
+pub struct FpsTelemetry {
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default)]
+    pub frametime_ms: Option<f64>,
+    #[serde(default)]
+    pub low_1pct: Option<f64>,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub needs_admin: bool,
+    #[serde(default)]
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
 pub struct TelemetrySnapshot {
     #[serde(default)]
     pub ts: f64,
@@ -274,6 +291,8 @@ pub struct TelemetrySnapshot {
     pub disks: Option<Vec<DriveEntry>>,
     #[serde(default)]
     pub top_processes: Option<Vec<ProcessEntry>>,
+    #[serde(default)]
+    pub fps: Option<FpsTelemetry>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,6 +1,7 @@
 use crate::format::{format_speed, format_speed_compact, short_gpu_name, threshold_color};
 use crate::protocol::{GpuTelemetry, TelemetrySnapshot, WidgetConfig};
 use crate::renderer::D2DRenderer;
+use crate::widgets::fps_badge::{format_fps_summary, fps_color};
 use windows::core::Result;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
@@ -262,7 +263,15 @@ fn render_compact(
     }
 
     if cfg.opt_bool("show_fps", false) {
-        items.push(("FPS".to_string(), "—".to_string(), cfg.upload_color.clone()));
+        let fps_txt = format_fps_summary(telemetry.fps.as_ref(), false);
+        let col = telemetry
+            .fps
+            .as_ref()
+            .and_then(|f| f.fps)
+            .map(|v| fps_color(v, &cfg.upload_color))
+            .unwrap_or(&cfg.upload_color)
+            .to_string();
+        items.push(("FPS".to_string(), fps_txt, col));
     }
 
     if items.is_empty() {
@@ -467,7 +476,14 @@ fn render_card(
     }
 
     if cfg.opt_bool("show_fps", false) {
-        draw_metric_row(y, "FPS", "—", None, &cfg.upload_color)?;
+        let fps_txt = format_fps_summary(telemetry.fps.as_ref(), true);
+        let col = telemetry
+            .fps
+            .as_ref()
+            .and_then(|f| f.fps)
+            .map(|v| fps_color(v, &cfg.upload_color))
+            .unwrap_or(&cfg.upload_color);
+        draw_metric_row(y, "FPS", &fps_txt, None, col)?;
     }
 
     Ok(())
@@ -671,8 +687,15 @@ fn render_expanded(
     }
 
     if cfg.opt_bool("show_fps", false) {
-        renderer.draw_text_crisp("FPS", &lbl_fmt, D2D_RECT_F { left: pad_x, top: y, right: pad_x + 48.0 * scale, bottom: y + text_h }, &cfg.upload_color, shadow)?;
-        renderer.draw_text_crisp("—", &val_fmt, D2D_RECT_F { left: pad_x + 48.0 * scale, top: y, right: width - pad_x, bottom: y + text_h }, &cfg.text_color, shadow)?;
+        let fps_txt = format_fps_summary(telemetry.fps.as_ref(), true);
+        let col = telemetry
+            .fps
+            .as_ref()
+            .and_then(|f| f.fps)
+            .map(|v| fps_color(v, &cfg.upload_color))
+            .unwrap_or(&cfg.upload_color);
+        renderer.draw_text_crisp("FPS", &lbl_fmt, D2D_RECT_F { left: pad_x, top: y, right: pad_x + 48.0 * scale, bottom: y + text_h }, col, shadow)?;
+        renderer.draw_text_crisp(&fps_txt, &val_fmt, D2D_RECT_F { left: pad_x + 48.0 * scale, top: y, right: width - pad_x, bottom: y + text_h }, &cfg.text_color, shadow)?;
     }
 
     Ok(())

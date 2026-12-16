@@ -1,5 +1,6 @@
 pub mod component_badges;
 pub mod detail_cards;
+pub mod fps_badge;
 pub mod net_speed;
 pub mod system_hud;
 
@@ -17,6 +18,7 @@ pub fn widget_dimensions(cfg: &WidgetConfig, telemetry: &TelemetrySnapshot) -> (
         "cpu_cores" => detail_cards::cpu_cores_dimensions(cfg, telemetry),
         "storage_drives" => detail_cards::storage_dimensions(cfg, telemetry),
         "top_processes" => detail_cards::top_processes_dimensions(cfg, telemetry),
+        "fps_badge" => fps_badge::dimensions(cfg),
         _ => (180, 36),
     }
 }
@@ -37,6 +39,7 @@ pub fn render_widget(
         "cpu_cores" => detail_cards::render_cpu_cores(renderer, cfg, telemetry, width, height),
         "storage_drives" => detail_cards::render_storage(renderer, cfg, telemetry, width, height),
         "top_processes" => detail_cards::render_top_processes(renderer, cfg, telemetry, width, height),
+        "fps_badge" => fps_badge::render(renderer, cfg, telemetry, width, height),
         _ => Ok(()),
     }
 }

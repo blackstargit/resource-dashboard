@@ -67,6 +67,7 @@ pub const ID_CHK_HUD_NET: i32 = 4064;
 pub const ID_CHK_HUD_DISK: i32 = 4065;
 pub const ID_CHK_HUD_TOP: i32 = 4066;
 pub const ID_CHK_HUD_BARS: i32 = 4067;
+pub const ID_CHK_HUD_FPS: i32 = 4068;
 pub const ID_GRP_PROC_OPTS: i32 = 4070;
 pub const ID_LBL_PROC_SORT: i32 = 4071;
 pub const ID_CMB_PROC_SORT: i32 = 4072;
@@ -427,8 +428,9 @@ pub fn create_settings_window() -> Result<SettingsWindow> {
         let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Multi-GPU", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 180, 418, 96, 20, ID_CHK_HUD_GPU)?;
         let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Network", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 282, 418, 90, 20, ID_CHK_HUD_NET)?;
         let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Disk", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 12, 446, 80, 20, ID_CHK_HUD_DISK)?;
-        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Top Process", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 96, 446, 110, 20, ID_CHK_HUD_TOP)?;
-        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Show Bars", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 216, 446, 110, 20, ID_CHK_HUD_BARS)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Top Process", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 96, 446, 102, 20, ID_CHK_HUD_TOP)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "FPS", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 202, 446, 62, 20, ID_CHK_HUD_FPS)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Show Bars", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP.0, 0, rx + 272, 446, 98, 20, ID_CHK_HUD_BARS)?;
 
         // ── Top Processes Options group ──
         let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Top Processes Options", BS_GROUPBOX as u32, 0, rx, 396, rw, 84, ID_GRP_PROC_OPTS)?;
@@ -561,7 +563,7 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
                         let l_idx = if cfg.layout == "stacked" { 1 } else { 0 };
                         SendMessageW(cmb_layout, CB_SETCURSEL, WPARAM(l_idx), LPARAM(0));
                     }
-                    "net_speed" | "cpu_ram_pill" | "gpu_pill" => {
+                    "net_speed" | "cpu_ram_pill" | "gpu_pill" | "fps_badge" => {
                         for item in ["Horizontal", "Stacked"] {
                             let w_item = to_wide(item);
                             SendMessageW(cmb_layout, CB_ADDSTRING, WPARAM(0), LPARAM(w_item.as_ptr() as isize));
@@ -648,6 +650,7 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
                 ID_CHK_HUD_NET,
                 ID_CHK_HUD_DISK,
                 ID_CHK_HUD_TOP,
+                ID_CHK_HUD_FPS,
                 ID_CHK_HUD_BARS,
             ] {
                 set_ctrl_visible(sw.hwnd, id, is_hud);
@@ -666,6 +669,7 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
                 set_check(sw.hwnd, ID_CHK_HUD_NET, cfg.opt_bool("show_network", true));
                 set_check(sw.hwnd, ID_CHK_HUD_DISK, cfg.opt_bool("show_disk", true));
                 set_check(sw.hwnd, ID_CHK_HUD_TOP, cfg.opt_bool("show_top_process", true));
+                set_check(sw.hwnd, ID_CHK_HUD_FPS, cfg.opt_bool("show_fps", false));
                 set_check(sw.hwnd, ID_CHK_HUD_BARS, cfg.opt_bool("show_bars", true));
             } else if is_net {
                 let unit = cfg.opt_str("unit", "bytes");

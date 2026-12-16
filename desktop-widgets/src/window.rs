@@ -300,7 +300,7 @@ pub fn show_widget_context_menu(hwnd: HWND, cfg: &WidgetConfig) -> i32 {
         }
 
         // Layout submenu
-        if matches!(cfg.kind.as_str(), "net_speed" | "cpu_ram_pill" | "gpu_pill") {
+        if matches!(cfg.kind.as_str(), "net_speed" | "cpu_ram_pill" | "gpu_pill" | "fps_badge") {
             if let Ok(layout_menu) = CreatePopupMenu() {
                 let _ = AppendMenuW(
                     layout_menu,

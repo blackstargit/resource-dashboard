@@ -253,6 +253,31 @@ DEFAULT_WIDGETS: dict[str, dict[str, Any]] = {
             "max_rows": 5,
         },
     },
+    "fps_badge": {
+        "widget_id": "fps_badge",
+        "kind": "fps_badge",
+        "label": "FPS Counter Badge",
+        "visible": False,
+        "x": -1,
+        "y": -1,
+        "size": "medium",
+        "layout": "horizontal",
+        "bg_color": "#0F172A",
+        "bg_opacity": 0,
+        "text_color": "#F8FAFC",
+        "accent_color": "#34D399",
+        "upload_color": "#34D399",
+        "download_color": "#38BDF8",
+        "font_scale": 1.0,
+        "corner_radius": 8,
+        "always_on_top": True,
+        "pin_above_taskbar": True,
+        "locked": False,
+        "click_through": False,
+        "snap_to_edges": True,
+        "refresh_ms": 500,
+        "options": {},
+    },
 }
 
 # Static baseline topics per widget kind (kinds with per-row toggles resolve dynamically).
@@ -264,6 +289,7 @@ WIDGET_TOPICS: dict[str, frozenset[str]] = {
     "cpu_cores": frozenset({"cpu"}),
     "storage_drives": frozenset({"disk", "disks"}),
     "top_processes": frozenset(),
+    "fps_badge": frozenset(),
 }
 
 

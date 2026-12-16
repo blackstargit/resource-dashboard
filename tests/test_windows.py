@@ -899,6 +899,63 @@ def test_phase4_fps_badge_zero_python_polling_and_live_ipc():
             hub.stop()
 
 
+def test_phase5_sparkline_and_history_widgets():
+    from app.collectors.registry import CollectorRegistry, CollectorSpec
+    from app.core.telemetry import TelemetryHub
+    from app.desktop.widgets import RustWidgetHost, WidgetConfigStore, find_widgets_executable
+    from app.desktop.widgets.store import topics_for_widget
+
+    tmp_dir = Path(tempfile.mkdtemp())
+    store = WidgetConfigStore(path=tmp_dir / "widgets.json")
+
+    sp = store.get_widget("live_sparkline")
+    assert sp is not None and topics_for_widget(sp) == frozenset({"cpu"})
+    sp_all = store.update_widget("live_sparkline", options={"metric": "all"})
+    assert topics_for_widget(sp_all) == frozenset({"cpu", "ram", "gpus"})
+    sp_net = store.update_widget("live_sparkline", options={"metric": "network"})
+    assert topics_for_widget(sp_net) == frozenset({"network"})
+
+    hs = store.update_widget("history_summary", options={"range": "7d"})
+    assert hs["options"]["range"] == "7d"
+    assert topics_for_widget(hs) == frozenset()
+
+    ta = store.update_widget("top_apps_history", options={"range": "1h", "max_rows": 4})
+    assert ta["options"]["range"] == "1h"
+    assert ta["options"]["max_rows"] == 4
+
+    # Verify history payload generation against SQLite test DB
+    host = RustWidgetHost(store=store)
+    payload = host._build_history_payload("24h", cpu_count=8, gpu_count=1, node_id="local")
+    assert payload is not None
+    assert payload["type"] == "history"
+    assert payload["range"] == "24h"
+    assert isinstance(payload["cpu_series"], list)
+    assert isinstance(payload["top_apps"], list)
+
+    exe = find_widgets_executable()
+    if os.name == "nt" and exe is not None:
+        reg = CollectorRegistry()
+        reg.register(CollectorSpec(name="cpu", collect=lambda: {"percent": 42.0}, available=lambda: True))
+        reg.register(CollectorSpec(name="ram", collect=lambda: {"percent": 55.0}, available=lambda: True))
+        reg.register(CollectorSpec(name="gpus", collect=lambda: [{"gpu_id": 0, "load_percent": 30.0}], available=lambda: True))
+        reg.register(CollectorSpec(name="network", collect=lambda: {"rx_bytes_s": 250_000, "tx_bytes_s": 25_000}, available=lambda: True))
+
+        hub = TelemetryHub(registry=reg, node_id="phase5-test")
+        live_host = RustWidgetHost(store=store, exe_path=exe)
+        try:
+            live_host.attach_hub(hub)
+            for wid in ("live_sparkline", "history_summary", "top_apps_history"):
+                live_host.set_widget_visible(wid, True)
+            assert live_host._proc is not None and live_host._proc.poll() is None
+            time.sleep(0.5)
+            assert live_host._proc is not None and live_host._proc.poll() is None
+            live_host.hide_all()
+            assert live_host._proc is None
+        finally:
+            live_host.detach_hub()
+            hub.stop()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

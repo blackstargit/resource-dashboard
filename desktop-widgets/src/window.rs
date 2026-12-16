@@ -29,6 +29,10 @@ pub const CMD_LAYOUT_STACKED: i32 = 3011;
 pub const CMD_LAYOUT_COMPACT: i32 = 3012;
 pub const CMD_LAYOUT_CARD: i32 = 3013;
 pub const CMD_LAYOUT_EXPANDED: i32 = 3014;
+pub const CMD_RANGE_1H: i32 = 3050;
+pub const CMD_RANGE_24H: i32 = 3051;
+pub const CMD_RANGE_7D: i32 = 3052;
+pub const CMD_RANGE_30D: i32 = 3053;
 pub const CMD_PRESET_TRANSPARENT: i32 = 3020;
 pub const CMD_PRESET_DARK_GLASS: i32 = 3021;
 pub const CMD_PRESET_SOLID_DARK: i32 = 3022;
@@ -353,6 +357,15 @@ pub fn show_widget_context_menu(hwnd: HWND, cfg: &WidgetConfig) -> i32 {
                     w!("Expanded Panel"),
                 );
                 let _ = AppendMenuW(menu, MF_POPUP, layout_menu.0 as usize, w!("Layout"));
+            }
+        } else if matches!(cfg.kind.as_str(), "history_summary" | "top_apps_history") {
+            let cur_range = cfg.opt_str("range", "24h");
+            if let Ok(range_menu) = CreatePopupMenu() {
+                let _ = AppendMenuW(range_menu, MF_STRING | if cur_range == "1h" { MF_CHECKED } else { Default::default() }, CMD_RANGE_1H as usize, w!("Last 1 Hour"));
+                let _ = AppendMenuW(range_menu, MF_STRING | if cur_range == "24h" { MF_CHECKED } else { Default::default() }, CMD_RANGE_24H as usize, w!("Last 24 Hours"));
+                let _ = AppendMenuW(range_menu, MF_STRING | if cur_range == "7d" { MF_CHECKED } else { Default::default() }, CMD_RANGE_7D as usize, w!("Last 7 Days"));
+                let _ = AppendMenuW(range_menu, MF_STRING | if cur_range == "30d" { MF_CHECKED } else { Default::default() }, CMD_RANGE_30D as usize, w!("Last 30 Days"));
+                let _ = AppendMenuW(menu, MF_POPUP, range_menu.0 as usize, w!("Time Range"));
             }
         }
 

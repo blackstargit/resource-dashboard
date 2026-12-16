@@ -1,6 +1,7 @@
 pub mod component_badges;
 pub mod detail_cards;
 pub mod fps_badge;
+pub mod history_widgets;
 pub mod net_speed;
 pub mod system_hud;
 
@@ -19,6 +20,9 @@ pub fn widget_dimensions(cfg: &WidgetConfig, telemetry: &TelemetrySnapshot) -> (
         "storage_drives" => detail_cards::storage_dimensions(cfg, telemetry),
         "top_processes" => detail_cards::top_processes_dimensions(cfg, telemetry),
         "fps_badge" => fps_badge::dimensions(cfg),
+        "live_sparkline" => history_widgets::sparkline_dimensions(cfg),
+        "history_summary" => history_widgets::history_summary_dimensions(cfg),
+        "top_apps_history" => history_widgets::top_apps_history_dimensions(cfg, telemetry),
         _ => (180, 36),
     }
 }
@@ -40,6 +44,9 @@ pub fn render_widget(
         "storage_drives" => detail_cards::render_storage(renderer, cfg, telemetry, width, height),
         "top_processes" => detail_cards::render_top_processes(renderer, cfg, telemetry, width, height),
         "fps_badge" => fps_badge::render(renderer, cfg, telemetry, width, height),
+        "live_sparkline" => history_widgets::render_sparkline(renderer, cfg, telemetry, width, height),
+        "history_summary" => history_widgets::render_history_summary(renderer, cfg, telemetry, width, height),
+        "top_apps_history" => history_widgets::render_top_apps_history(renderer, cfg, telemetry, width, height),
         _ => Ok(()),
     }
 }

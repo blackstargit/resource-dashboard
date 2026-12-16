@@ -24,6 +24,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
+from app.collectors import gpu as gpu_collector
 from app.collectors.network import NetworkSampler, list_network_interfaces
 from app.collectors import processes as processes_collector
 from app.core import config
@@ -34,6 +35,7 @@ from app.desktop.widgets.store import (
     WidgetConfigStore,
     topics_for_widget,
 )
+from app.history import store as history_store
 
 if TYPE_CHECKING:
     from app.core.telemetry import Subscription, TelemetryHub
@@ -170,6 +172,11 @@ class RustWidgetHost:
         self._top_procs_cache: list[dict[str, Any]] = []
         self._top_procs_mono: float = 0.0
 
+        self._history_ranges: frozenset[str] = frozenset()
+        self._history_stop = threading.Event()
+        self._history_wake = threading.Event()
+        self._history_thread: threading.Thread | None = None
+
         self._proc: subprocess.Popen[str] | None = None
         self._job_handle: int | None = None
         self._reader_thread: threading.Thread | None = None
@@ -209,6 +216,7 @@ class RustWidgetHost:
                 return
             self._stopping = True
             self._unsubscribe_unlocked()
+            self._stop_history_thread_unlocked()
             self._hub = None
             self._settings_open = False
         self._terminate_process()
@@ -301,12 +309,16 @@ class RustWidgetHost:
 
         if not should_run:
             self._unsubscribe_unlocked()
+            self._stop_history_thread_unlocked()
             self._terminate_process_unlocked()
             return
 
         if not self._ensure_process_unlocked():
             self._unsubscribe_unlocked()
+            self._stop_history_thread_unlocked()
             return
+
+        self._reconcile_history_unlocked(state)
 
         if not any_visible or self._hub is None:
             self._unsubscribe_unlocked()
@@ -355,6 +367,144 @@ class RustWidgetHost:
                 logger.exception("Failed unsubscribing RustWidgetHost from TelemetryHub")
         self._sub = None
         self._sub_topics = frozenset()
+
+    def _reconcile_history_unlocked(self, state: dict[str, Any]) -> None:
+        ranges: set[str] = set()
+        for wid, cfg in state.get("widgets", {}).items():
+            if not cfg.get("visible"):
+                continue
+            kind = cfg.get("kind", wid)
+            if kind in ("history_summary", "top_apps_history"):
+                opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
+                rk = str(opts.get("range", "24h")).strip()
+                if rk in ("1h", "24h", "7d", "30d"):
+                    ranges.add(rk)
+                else:
+                    ranges.add("24h")
+        new_ranges = frozenset(ranges)
+        if not new_ranges:
+            self._stop_history_thread_unlocked()
+            return
+
+        changed = new_ranges != self._history_ranges
+        self._history_ranges = new_ranges
+        if self._history_thread is None or not self._history_thread.is_alive():
+            self._history_stop.clear()
+            self._history_wake.set()
+            t = threading.Thread(
+                target=self._history_loop,
+                name="rd-widgets-history",
+                daemon=True,
+            )
+            self._history_thread = t
+            t.start()
+        elif changed:
+            self._history_wake.set()
+
+    def _stop_history_thread_unlocked(self) -> None:
+        self._history_ranges = frozenset()
+        self._history_stop.set()
+        self._history_wake.set()
+        self._history_thread = None
+
+    def _history_loop(self) -> None:
+        while not self._history_stop.is_set():
+            self._history_wake.wait(timeout=30.0)
+            self._history_wake.clear()
+            if self._history_stop.is_set():
+                return
+            with self._lock:
+                ranges = set(self._history_ranges)
+                proc = self._proc
+                hub = self._hub
+            if not ranges or proc is None or proc.poll() is not None:
+                continue
+            node_id = hub.node_id if hub is not None else config.NODE_ID
+            cpu_count = os.cpu_count() or 1
+            try:
+                gpu_count = sum(1 for g in gpu_collector.get_gpu_stats() if gpu_collector.has_gpu_telemetry(g))
+            except Exception:
+                gpu_count = 0
+            for rk in sorted(ranges):
+                if self._history_stop.is_set():
+                    return
+                payload = self._build_history_payload(rk, cpu_count, gpu_count, node_id)
+                if payload is not None:
+                    self._send_to_proc(proc, payload)
+
+    def _build_history_payload(
+        self,
+        range_key: str,
+        cpu_count: int,
+        gpu_count: int,
+        node_id: str,
+    ) -> dict[str, Any] | None:
+        try:
+            history_store.init_history()
+            res = history_store.query_history(
+                range_key,
+                time.time(),
+                cpu_count=cpu_count,
+                gpu_count=gpu_count,
+                node_id=node_id,
+            )
+        except Exception as exc:
+            logger.debug("Widget history query (%s) failed: %s", range_key, exc)
+            return None
+
+        host_rows = res.get("host") or []
+        gpu_rows = res.get("gpus") or []
+        totals = res.get("totals") or []
+
+        # Downsample evenly to at most 48 points for crisp desktop sparklines.
+        def _downsample(vals: list[float], cap: int = 48) -> list[float]:
+            if len(vals) <= cap:
+                return [round(v, 1) for v in vals]
+            step = len(vals) / cap
+            return [round(vals[min(len(vals) - 1, int(i * step))], 1) for i in range(cap)]
+
+        cpu_vals = [float(r.get("cpu_avg") or 0.0) for r in host_rows]
+        ram_vals = [float(r.get("ram_avg") or 0.0) for r in host_rows]
+        cpu_peak = max((float(r.get("cpu_max") or 0.0) for r in host_rows), default=0.0)
+        ram_peak = max((float(r.get("ram_max") or 0.0) for r in host_rows), default=0.0)
+
+        # Average GPU util across GPUs per timestamp bucket.
+        gpu_by_t: dict[int, list[float]] = {}
+        gpu_peak = 0.0
+        for g in gpu_rows:
+            t_val = int(g.get("t") or 0)
+            u = float(g.get("util_avg") or 0.0)
+            gpu_by_t.setdefault(t_val, []).append(u)
+            gpu_peak = max(gpu_peak, float(g.get("util_max") or 0.0))
+        gpu_vals = [sum(v) / len(v) for _t, v in sorted(gpu_by_t.items())]
+
+        top_apps = [
+            {
+                "project": str(row.get("project") or ""),
+                "cpu_core_hours": round(float(row.get("cpu_core_hours") or 0.0), 2),
+                "gpu_hours": round(float(row.get("gpu_hours") or 0.0), 2),
+                "ram_avg_mb": round(float(row.get("ram_avg_mb") or 0.0), 1),
+                "gpu_mem_peak_mb": round(float(row.get("gpu_mem_peak_mb") or 0.0), 1),
+                "active_hours": round(float(row.get("active_hours") or 0.0), 2),
+            }
+            for row in totals[:8]
+        ]
+
+        return {
+            "type": "history",
+            "range": range_key,
+            "samples": len(host_rows),
+            "cpu_series": _downsample(cpu_vals),
+            "ram_series": _downsample(ram_vals),
+            "gpu_series": _downsample(gpu_vals),
+            "cpu_avg": round(sum(cpu_vals) / len(cpu_vals), 1) if cpu_vals else None,
+            "cpu_peak": round(cpu_peak, 1) if host_rows else None,
+            "ram_avg": round(sum(ram_vals) / len(ram_vals), 1) if ram_vals else None,
+            "ram_peak": round(ram_peak, 1) if host_rows else None,
+            "gpu_avg": round(sum(gpu_vals) / len(gpu_vals), 1) if gpu_vals else None,
+            "gpu_peak": round(gpu_peak, 1) if gpu_vals else None,
+            "top_apps": top_apps,
+        }
 
     def _ensure_process_unlocked(self) -> bool:
         if self._proc is not None and self._proc.poll() is None:

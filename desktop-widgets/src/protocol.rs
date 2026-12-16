@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WidgetsState {
@@ -274,25 +274,111 @@ pub struct FpsTelemetry {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[allow(dead_code)]
+pub struct HistoryAppEntry {
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub cpu_core_hours: f64,
+    #[serde(default)]
+    pub gpu_hours: f64,
+    #[serde(default)]
+    pub ram_avg_mb: f64,
+    #[serde(default)]
+    pub gpu_mem_peak_mb: f64,
+    #[serde(default)]
+    pub active_hours: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[allow(dead_code)]
+pub struct HistoryRangeData {
+    #[serde(default)]
+    pub range: String,
+    #[serde(default)]
+    pub samples: usize,
+    #[serde(default)]
+    pub cpu_series: Vec<f64>,
+    #[serde(default)]
+    pub ram_series: Vec<f64>,
+    #[serde(default)]
+    pub gpu_series: Vec<f64>,
+    #[serde(default)]
+    pub cpu_avg: Option<f64>,
+    #[serde(default)]
+    pub cpu_peak: Option<f64>,
+    #[serde(default)]
+    pub ram_avg: Option<f64>,
+    #[serde(default)]
+    pub ram_peak: Option<f64>,
+    #[serde(default)]
+    pub gpu_avg: Option<f64>,
+    #[serde(default)]
+    pub gpu_peak: Option<f64>,
+    #[serde(default)]
+    pub top_apps: Vec<HistoryAppEntry>,
+}
+
+const LIVE_RING_CAP: usize = 60;
+
+#[derive(Debug, Clone, Default)]
+pub struct LiveRingBuffers {
+    pub cpu: VecDeque<f64>,
+    pub ram: VecDeque<f64>,
+    pub gpu: VecDeque<f64>,
+    pub net_rx: VecDeque<f64>,
+    pub net_tx: VecDeque<f64>,
+}
+
+impl LiveRingBuffers {
+    fn push(buf: &mut VecDeque<f64>, val: f64) {
+        if !val.is_finite() {
+            return;
+        }
+        if buf.len() >= LIVE_RING_CAP {
+            buf.pop_front();
+        }
+        buf.push_back(val);
+    }
+
+    pub fn push_snapshot(&mut self, snap: &TelemetrySnapshot) {
+        if let Some(c) = snap.cpu.as_ref() {
+            Self::push(&mut self.cpu, c.percent);
+        }
+        if let Some(r) = snap.ram.as_ref() {
+            Self::push(&mut self.ram, r.percent);
+        }
+        if let Some(gpus) = snap.gpus.as_ref() {
+            let loads: Vec<f64> = gpus
+                .iter()
+                .filter(|g| g.error.is_none())
+                .filter_map(|g| g.load_percent)
+                .collect();
+            if !loads.is_empty() {
+                let max_load = loads.into_iter().fold(0.0_f64, f64::max);
+                Self::push(&mut self.gpu, max_load);
+            }
+        }
+        if let Some(n) = snap.network.as_ref() {
+            Self::push(&mut self.net_rx, n.rx_bytes_s);
+            Self::push(&mut self.net_tx, n.tx_bytes_s);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
 pub struct TelemetrySnapshot {
-    #[serde(default)]
     pub ts: f64,
-    #[serde(default)]
     pub network: Option<NetworkTelemetry>,
-    #[serde(default)]
     pub cpu: Option<CpuTelemetry>,
-    #[serde(default)]
     pub ram: Option<RamTelemetry>,
-    #[serde(default)]
     pub gpus: Option<Vec<GpuTelemetry>>,
-    #[serde(default)]
     pub disk: Option<DiskTelemetry>,
-    #[serde(default)]
     pub disks: Option<Vec<DriveEntry>>,
-    #[serde(default)]
     pub top_processes: Option<Vec<ProcessEntry>>,
-    #[serde(default)]
     pub fps: Option<FpsTelemetry>,
+    pub live_rings: LiveRingBuffers,
+    pub history_by_range: HashMap<String, HistoryRangeData>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -321,6 +407,7 @@ pub enum InboundMessage {
         #[serde(default)]
         top_processes: Option<Vec<ProcessEntry>>,
     },
+    History(HistoryRangeData),
     Cmd {
         action: String,
         #[serde(default)]

@@ -278,6 +278,88 @@ DEFAULT_WIDGETS: dict[str, dict[str, Any]] = {
         "refresh_ms": 500,
         "options": {},
     },
+    "live_sparkline": {
+        "widget_id": "live_sparkline",
+        "kind": "live_sparkline",
+        "label": "Live Sparkline Graph",
+        "visible": False,
+        "x": -1,
+        "y": -1,
+        "size": "medium",
+        "layout": "card",
+        "bg_color": "#0F172A",
+        "bg_opacity": 84,
+        "text_color": "#F8FAFC",
+        "accent_color": "#38BDF8",
+        "upload_color": "#34D399",
+        "download_color": "#38BDF8",
+        "font_scale": 1.0,
+        "corner_radius": 10,
+        "always_on_top": True,
+        "pin_above_taskbar": False,
+        "locked": False,
+        "click_through": False,
+        "snap_to_edges": True,
+        "refresh_ms": 1000,
+        "options": {
+            "metric": "cpu",
+        },
+    },
+    "history_summary": {
+        "widget_id": "history_summary",
+        "kind": "history_summary",
+        "label": "History Summary Card",
+        "visible": False,
+        "x": -1,
+        "y": -1,
+        "size": "medium",
+        "layout": "card",
+        "bg_color": "#0F172A",
+        "bg_opacity": 84,
+        "text_color": "#F8FAFC",
+        "accent_color": "#38BDF8",
+        "upload_color": "#34D399",
+        "download_color": "#38BDF8",
+        "font_scale": 1.0,
+        "corner_radius": 10,
+        "always_on_top": True,
+        "pin_above_taskbar": False,
+        "locked": False,
+        "click_through": False,
+        "snap_to_edges": True,
+        "refresh_ms": 2000,
+        "options": {
+            "range": "24h",
+        },
+    },
+    "top_apps_history": {
+        "widget_id": "top_apps_history",
+        "kind": "top_apps_history",
+        "label": "Top Apps History Card",
+        "visible": False,
+        "x": -1,
+        "y": -1,
+        "size": "medium",
+        "layout": "card",
+        "bg_color": "#0F172A",
+        "bg_opacity": 84,
+        "text_color": "#F8FAFC",
+        "accent_color": "#38BDF8",
+        "upload_color": "#34D399",
+        "download_color": "#38BDF8",
+        "font_scale": 1.0,
+        "corner_radius": 10,
+        "always_on_top": True,
+        "pin_above_taskbar": False,
+        "locked": False,
+        "click_through": False,
+        "snap_to_edges": True,
+        "refresh_ms": 2000,
+        "options": {
+            "range": "24h",
+            "max_rows": 5,
+        },
+    },
 }
 
 # Static baseline topics per widget kind (kinds with per-row toggles resolve dynamically).
@@ -290,14 +372,16 @@ WIDGET_TOPICS: dict[str, frozenset[str]] = {
     "storage_drives": frozenset({"disk", "disks"}),
     "top_processes": frozenset(),
     "fps_badge": frozenset(),
+    "history_summary": frozenset(),
+    "top_apps_history": frozenset(),
 }
 
 
 def topics_for_widget(cfg: dict[str, Any]) -> frozenset[str]:
     """Return the exact TelemetryHub topic names required by a widget config."""
     kind = str(cfg.get("kind") or cfg.get("widget_id") or "")
+    opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
     if kind == "system_hud":
-        opts = cfg.get("options") if isinstance(cfg.get("options"), dict) else {}
         topics: set[str] = set()
         if opts.get("show_cpu", True):
             topics.add("cpu")
@@ -310,6 +394,17 @@ def topics_for_widget(cfg: dict[str, Any]) -> frozenset[str]:
         if opts.get("show_disk", True):
             topics.add("disk")
         return frozenset(topics)
+    if kind == "live_sparkline":
+        metric = str(opts.get("metric", "cpu")).strip().lower()
+        if metric == "ram":
+            return frozenset({"ram"})
+        if metric == "gpu":
+            return frozenset({"gpus"})
+        if metric == "network":
+            return frozenset({"network"})
+        if metric == "all":
+            return frozenset({"cpu", "ram", "gpus"})
+        return frozenset({"cpu"})
     return WIDGET_TOPICS.get(kind, frozenset())
 
 
@@ -392,6 +487,10 @@ def _sanitize_widget(widget_id: str, raw: dict[str, Any] | None) -> dict[str, An
                 if k == "unit" and s not in ("bytes", "bits"):
                     continue
                 if k == "sort_by" and s not in ("cpu", "memory"):
+                    continue
+                if k == "metric" and s not in ("cpu", "ram", "gpu", "network", "all"):
+                    continue
+                if k == "range" and s not in ("1h", "24h", "7d", "30d"):
                     continue
                 if s:
                     opts[k] = s

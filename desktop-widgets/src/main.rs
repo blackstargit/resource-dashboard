@@ -303,7 +303,17 @@ impl AppState {
                 if top_processes.is_some() {
                     self.telemetry.top_processes = top_processes;
                 }
+                let snap_copy = self.telemetry.clone();
+                self.telemetry.live_rings.push_snapshot(&snap_copy);
                 self.paint_all_visible();
+            }
+            InboundMessage::History(hist) => {
+                if !hist.range.is_empty() {
+                    self.telemetry
+                        .history_by_range
+                        .insert(hist.range.clone(), hist);
+                    self.paint_all_visible();
+                }
             }
             InboundMessage::Cmd { action, widget_id } => match action.as_str() {
                 "open_settings" => self.open_settings(&widget_id),
@@ -515,6 +525,10 @@ fn apply_context_menu_cmd(wid: &str, cmd: i32) {
                     window::CMD_LAYOUT_COMPACT => cfg.layout = "compact".to_string(),
                     window::CMD_LAYOUT_CARD => cfg.layout = "card".to_string(),
                     window::CMD_LAYOUT_EXPANDED => cfg.layout = "expanded".to_string(),
+                    window::CMD_RANGE_1H => cfg.set_opt("range", serde_json::json!("1h")),
+                    window::CMD_RANGE_24H => cfg.set_opt("range", serde_json::json!("24h")),
+                    window::CMD_RANGE_7D => cfg.set_opt("range", serde_json::json!("7d")),
+                    window::CMD_RANGE_30D => cfg.set_opt("range", serde_json::json!("30d")),
                     window::CMD_PRESET_TRANSPARENT => {
                         settings_ui::apply_style_preset(cfg, settings_ui::ID_BTN_PRESET_TRANS);
                     }
@@ -898,6 +912,31 @@ unsafe extern "system" fn settings_wnd_proc(
                             if let Some(cfg) = app.state.widgets.get_mut(&wid) {
                                 let idx = settings_ui::read_combo(hwnd, ctrl_id);
                                 cfg.set_opt("gpu_index", serde_json::json!(idx));
+                                changed = true;
+                            }
+                        }
+                        settings_ui::ID_CMB_SPARK_METRIC if notify == CBN_SELCHANGE => {
+                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
+                                let metric = match settings_ui::read_combo(hwnd, ctrl_id) {
+                                    1 => "ram",
+                                    2 => "gpu",
+                                    3 => "network",
+                                    4 => "all",
+                                    _ => "cpu",
+                                };
+                                cfg.set_opt("metric", serde_json::json!(metric));
+                                changed = true;
+                            }
+                        }
+                        settings_ui::ID_CMB_HIST_RANGE if notify == CBN_SELCHANGE => {
+                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
+                                let range = match settings_ui::read_combo(hwnd, ctrl_id) {
+                                    0 => "1h",
+                                    2 => "7d",
+                                    3 => "30d",
+                                    _ => "24h",
+                                };
+                                cfg.set_opt("range", serde_json::json!(range));
                                 changed = true;
                             }
                         }

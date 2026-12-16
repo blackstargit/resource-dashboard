@@ -2,12 +2,13 @@ use crate::format::parse_hex_rgb;
 use windows::core::{PCWSTR, Result};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -500,6 +501,130 @@ impl D2DRenderer {
                 },
                 &brush,
             );
+        }
+        Ok(())
+    }
+
+    /// Draw a smooth Direct2D sparkline chart with subtle guide frame and endpoint dot.
+    pub fn draw_sparkline(
+        &self,
+        rect: D2D_RECT_F,
+        values: &[f64],
+        max_val: f64,
+        line_hex: &str,
+        text_hex: &str,
+        transparent_bg: bool,
+    ) -> Result<()> {
+        let w = (rect.right - rect.left).max(4.0);
+        let h = (rect.bottom - rect.top).max(6.0);
+        let (tr, tg, tb) = parse_hex_rgb(text_hex, (0.95, 0.96, 0.98));
+        let (lr, lg, lb) = parse_hex_rgb(line_hex, (0.22, 0.74, 0.97));
+
+        unsafe {
+            // Subtle plot backing & midline
+            let bg_brush = self.target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: tr,
+                    g: tg,
+                    b: tb,
+                    a: if transparent_bg { 0.14 } else { 0.06 },
+                },
+                None,
+            )?;
+            self.target.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                },
+                &bg_brush,
+            );
+
+            let grid_brush = self.target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: tr,
+                    g: tg,
+                    b: tb,
+                    a: if transparent_bg { 0.20 } else { 0.10 },
+                },
+                None,
+            )?;
+            let mid_y = rect.top + h * 0.5;
+            self.target.DrawLine(
+                D2D_POINT_2F { x: rect.left + 2.0, y: mid_y },
+                D2D_POINT_2F { x: rect.right - 2.0, y: mid_y },
+                &grid_brush,
+                0.75,
+                None,
+            );
+
+            if values.is_empty() {
+                return Ok(());
+            }
+
+            let denom = if max_val.is_finite() && max_val > 0.0 {
+                max_val
+            } else {
+                100.0
+            };
+
+            let pad = 2.5;
+            let plot_w = (w - pad * 2.0).max(1.0);
+            let plot_h = (h - pad * 2.0).max(1.0);
+
+            let to_pt = |idx: usize, val: f64, len: usize| -> D2D_POINT_2F {
+                let frac_x = if len <= 1 {
+                    1.0
+                } else {
+                    (idx as f32) / ((len - 1) as f32)
+                };
+                let norm_y = if val.is_finite() {
+                    (val / denom).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                D2D_POINT_2F {
+                    x: rect.left + pad + frac_x * plot_w,
+                    y: rect.bottom - pad - norm_y * plot_h,
+                }
+            };
+
+            let line_brush = self.target.CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: lr,
+                    g: lg,
+                    b: lb,
+                    a: 0.96,
+                },
+                None,
+            )?;
+
+            if values.len() >= 2 {
+                let mut prev = to_pt(0, values[0], values.len());
+                for (i, &v) in values.iter().enumerate().skip(1) {
+                    let cur = to_pt(i, v, values.len());
+                    self.target.DrawLine(prev, cur, &line_brush, 1.7, None);
+                    prev = cur;
+                }
+                self.target.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: prev,
+                        radiusX: 2.3,
+                        radiusY: 2.3,
+                    },
+                    &line_brush,
+                );
+            } else {
+                let pt = to_pt(0, values[0], 1);
+                self.target.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt,
+                        radiusX: 2.5,
+                        radiusY: 2.5,
+                    },
+                    &line_brush,
+                );
+            }
         }
         Ok(())
     }

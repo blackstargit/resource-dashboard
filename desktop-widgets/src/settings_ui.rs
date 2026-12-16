@@ -74,6 +74,12 @@ pub const ID_CMB_PROC_SORT: i32 = 4072;
 pub const ID_GRP_GPU_OPTS: i32 = 4075;
 pub const ID_LBL_GPU_IDX: i32 = 4076;
 pub const ID_CMB_GPU_IDX: i32 = 4077;
+pub const ID_GRP_SPARK_OPTS: i32 = 4080;
+pub const ID_LBL_SPARK_METRIC: i32 = 4081;
+pub const ID_CMB_SPARK_METRIC: i32 = 4082;
+pub const ID_GRP_HIST_OPTS: i32 = 4085;
+pub const ID_LBL_HIST_RANGE: i32 = 4086;
+pub const ID_CMB_HIST_RANGE: i32 = 4087;
 pub const ID_BTN_CLOSE: i32 = 4099;
 
 const BST_UNCHECKED: usize = 0;
@@ -450,6 +456,24 @@ pub fn create_settings_window() -> Result<SettingsWindow> {
             SendMessageW(cmb_gidx, CB_ADDSTRING, WPARAM(0), LPARAM(w_item.as_ptr() as isize));
         }
 
+        // ── Live Sparkline Options group ──
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Sparkline Metric", BS_GROUPBOX as u32, 0, rx, 396, rw, 84, ID_GRP_SPARK_OPTS)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("STATIC"), "Metric:", 0, 0, rx + 12, 422, 54, 20, ID_LBL_SPARK_METRIC)?;
+        let cmb_spark = create_ctrl(hwnd, hinst, font, w!("COMBOBOX"), "", (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0, 0, rx + 72, 418, 210, 140, ID_CMB_SPARK_METRIC)?;
+        for item in ["CPU %", "RAM %", "GPU %", "Network Download", "All (CPU + RAM + GPU)"] {
+            let w_item = to_wide(item);
+            SendMessageW(cmb_spark, CB_ADDSTRING, WPARAM(0), LPARAM(w_item.as_ptr() as isize));
+        }
+
+        // ── History Range Options group ──
+        let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "SQLite History Range", BS_GROUPBOX as u32, 0, rx, 396, rw, 84, ID_GRP_HIST_OPTS)?;
+        let _ = create_ctrl(hwnd, hinst, font, w!("STATIC"), "Range:", 0, 0, rx + 12, 422, 54, 20, ID_LBL_HIST_RANGE)?;
+        let cmb_hist = create_ctrl(hwnd, hinst, font, w!("COMBOBOX"), "", (CBS_DROPDOWNLIST as u32) | WS_TABSTOP.0, 0, rx + 72, 418, 180, 120, ID_CMB_HIST_RANGE)?;
+        for item in ["Last 1 Hour", "Last 24 Hours", "Last 7 Days", "Last 30 Days"] {
+            let w_item = to_wide(item);
+            SendMessageW(cmb_hist, CB_ADDSTRING, WPARAM(0), LPARAM(w_item.as_ptr() as isize));
+        }
+
         // Close button
         let _ = create_ctrl(hwnd, hinst, font, w!("BUTTON"), "Close", (BS_PUSHBUTTON as u32) | WS_TABSTOP.0, 0, rx + rw - 92, 486, 92, 28, ID_BTN_CLOSE)?;
 
@@ -631,6 +655,8 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
             let is_hud = cfg.kind == "system_hud";
             let is_proc = cfg.kind == "top_processes";
             let is_gpu_pill = cfg.kind == "gpu_pill";
+            let is_spark = cfg.kind == "live_sparkline";
+            let is_hist = matches!(cfg.kind.as_str(), "history_summary" | "top_apps_history");
 
             for id in [
                 ID_GRP_NET_OPTS,
@@ -660,6 +686,12 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
             }
             for id in [ID_GRP_GPU_OPTS, ID_LBL_GPU_IDX, ID_CMB_GPU_IDX] {
                 set_ctrl_visible(sw.hwnd, id, is_gpu_pill);
+            }
+            for id in [ID_GRP_SPARK_OPTS, ID_LBL_SPARK_METRIC, ID_CMB_SPARK_METRIC] {
+                set_ctrl_visible(sw.hwnd, id, is_spark);
+            }
+            for id in [ID_GRP_HIST_OPTS, ID_LBL_HIST_RANGE, ID_CMB_HIST_RANGE] {
+                set_ctrl_visible(sw.hwnd, id, is_hist);
             }
 
             if is_hud {
@@ -694,6 +726,25 @@ pub fn sync_controls(sw: &mut SettingsWindow, state: &WidgetsState, interfaces: 
                     .unwrap_or(0)
                     .min(3) as usize;
                 set_combo(sw.hwnd, ID_CMB_GPU_IDX, gidx);
+            } else if is_spark {
+                let m = cfg.opt_str("metric", "cpu");
+                let idx = match m.as_str() {
+                    "ram" => 1,
+                    "gpu" => 2,
+                    "network" => 3,
+                    "all" => 4,
+                    _ => 0,
+                };
+                set_combo(sw.hwnd, ID_CMB_SPARK_METRIC, idx);
+            } else if is_hist {
+                let r = cfg.opt_str("range", "24h");
+                let idx = match r.as_str() {
+                    "1h" => 0,
+                    "7d" => 2,
+                    "30d" => 3,
+                    _ => 1,
+                };
+                set_combo(sw.hwnd, ID_CMB_HIST_RANGE, idx);
             }
         }
     }

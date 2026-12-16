@@ -440,10 +440,158 @@ pub enum InboundMessage {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutboundMessage<'a> {
-    Ready { version: &'a str },
-    StateChanged { state: &'a WidgetsState },
+    Ready {
+        version: &'a str,
+    },
+    StateChanged {
+        state: &'a WidgetsState,
+    },
     SettingsClosed,
-    Action { action: &'a str },
+    Action {
+        action: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        widget_id: Option<&'a str>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StylePreset {
+    Transparent,
+    DarkGlass,
+    SolidDark,
+    LightGlass,
+    OledBlack,
+}
+
+pub fn apply_style_preset(cfg: &mut WidgetConfig, preset: StylePreset) {
+    match preset {
+        StylePreset::Transparent => {
+            cfg.bg_opacity = 0;
+            cfg.text_color = "#F8FAFC".to_string();
+            cfg.accent_color = "#38BDF8".to_string();
+            cfg.download_color = "#38BDF8".to_string();
+            cfg.upload_color = "#34D399".to_string();
+        }
+        StylePreset::DarkGlass => {
+            cfg.bg_color = "#0F172A".to_string();
+            cfg.bg_opacity = 82;
+            cfg.text_color = "#F8FAFC".to_string();
+            cfg.accent_color = "#38BDF8".to_string();
+            cfg.download_color = "#38BDF8".to_string();
+            cfg.upload_color = "#34D399".to_string();
+        }
+        StylePreset::SolidDark => {
+            cfg.bg_color = "#0B1120".to_string();
+            cfg.bg_opacity = 100;
+            cfg.text_color = "#F8FAFC".to_string();
+            cfg.accent_color = "#38BDF8".to_string();
+            cfg.download_color = "#38BDF8".to_string();
+            cfg.upload_color = "#34D399".to_string();
+        }
+        StylePreset::LightGlass => {
+            cfg.bg_color = "#F8FAFC".to_string();
+            cfg.bg_opacity = 88;
+            cfg.text_color = "#0F172A".to_string();
+            cfg.accent_color = "#0284C7".to_string();
+            cfg.download_color = "#0284C7".to_string();
+            cfg.upload_color = "#059669".to_string();
+        }
+        StylePreset::OledBlack => {
+            cfg.bg_color = "#000000".to_string();
+            cfg.bg_opacity = 100;
+            cfg.text_color = "#FFFFFF".to_string();
+            cfg.accent_color = "#38BDF8".to_string();
+            cfg.download_color = "#38BDF8".to_string();
+            cfg.upload_color = "#4ADE80".to_string();
+        }
+    }
+}
+
+pub fn default_block(block_type: &str) -> serde_json::Value {
+    match block_type {
+        "cpu" => serde_json::json!({
+            "type": "cpu",
+            "mode": "summary",
+            "show_freq": true,
+            "show_threads": false,
+            "show_bar": true,
+        }),
+        "ram" => serde_json::json!({
+            "type": "ram",
+            "format": "gb_pct",
+            "show_swap": false,
+            "show_bar": true,
+        }),
+        "gpu" => serde_json::json!({
+            "type": "gpu",
+            "target": "all",
+            "show_load": true,
+            "show_vram": true,
+            "show_temp": true,
+            "show_power": false,
+            "show_clocks": false,
+            "show_fan": false,
+            "show_bars": true,
+        }),
+        "network" => serde_json::json!({
+            "type": "network",
+            "interface": "auto",
+            "unit": "bytes",
+            "show_arrows": true,
+            "show_totals": false,
+        }),
+        "storage" => serde_json::json!({
+            "type": "storage",
+            "mode": "primary",
+            "max_drives": 4,
+            "show_free": true,
+            "show_bars": true,
+        }),
+        "top_processes" => serde_json::json!({
+            "type": "top_processes",
+            "count": 5,
+            "sort_by": "cpu",
+            "show_ram": true,
+            "show_vram": false,
+            "show_pid": false,
+        }),
+        "fps" => serde_json::json!({
+            "type": "fps",
+            "show_frametime": true,
+            "show_1pct_low": true,
+        }),
+        "sparkline" => serde_json::json!({
+            "type": "sparkline",
+            "metric": "cpu",
+            "height": "compact",
+        }),
+        "history_summary" => serde_json::json!({
+            "type": "history_summary",
+            "range": "24h",
+            "show_cpu": true,
+            "show_ram": true,
+            "show_gpu": true,
+        }),
+        "top_apps_history" => serde_json::json!({
+            "type": "top_apps_history",
+            "range": "24h",
+            "count": 5,
+            "show_bars": true,
+        }),
+        "system_info" => serde_json::json!({
+            "type": "system_info",
+            "show_uptime": true,
+            "show_hostname": true,
+            "show_battery": true,
+        }),
+        _ => serde_json::json!({
+            "type": "cpu",
+            "mode": "summary",
+            "show_freq": true,
+            "show_threads": false,
+            "show_bar": true,
+        }),
+    }
 }
 
 pub fn send_outbound(msg: &OutboundMessage<'_>) {

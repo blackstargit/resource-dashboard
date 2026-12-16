@@ -4,15 +4,16 @@ mod format;
 mod fps_etw;
 mod protocol;
 mod renderer;
-mod settings_ui;
+mod studio;
 mod widgets;
 mod window;
 
 use fps_etw::FpsMonitor;
-
-use protocol::{send_outbound, InboundMessage, OutboundMessage, TelemetrySnapshot, WidgetsState};
+use protocol::{
+    apply_style_preset, send_outbound, InboundMessage, OutboundMessage, StylePreset,
+    TelemetrySnapshot, WidgetsState,
+};
 use renderer::D2DRenderer;
-use settings_ui::SettingsWindow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::BufRead;
@@ -27,10 +28,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, CBN_SELCHANGE,
-    LBN_SELCHANGE, MSG, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_HSCROLL,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, MSG, WM_APP,
+    WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW,
 };
 
 const MSG_WINDOW_CLASS: PCWSTR = w!("ResourceDashboardWidgetIpc");
@@ -43,27 +43,17 @@ struct AppState {
     msg_hwnd: HWND,
     renderer: D2DRenderer,
     state: WidgetsState,
-    interfaces: Vec<String>,
     telemetry: TelemetrySnapshot,
     fps_monitor: FpsMonitor,
     fps_timer_active: bool,
     windows: HashMap<String, WidgetWindow>,
     hwnd_to_id: HashMap<isize, String>,
-    settings: Option<SettingsWindow>,
     ipc_queue: Arc<Mutex<VecDeque<InboundMessage>>>,
     dirty: bool,
 }
 
 thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
-}
-
-fn loword(v: usize) -> u16 {
-    (v & 0xFFFF) as u16
-}
-
-fn hiword(v: usize) -> u16 {
-    ((v >> 16) & 0xFFFF) as u16
 }
 
 impl AppState {
@@ -284,21 +274,11 @@ impl AppState {
         send_outbound(&OutboundMessage::StateChanged { state: &self.state });
     }
 
-    fn refresh_settings_if_open(&mut self) {
-        if let Some(sw) = self.settings.as_mut() {
-            settings_ui::sync_controls(sw, &self.state, &self.interfaces);
-        }
-    }
-
-    fn handle_inbound(&mut self, msg: InboundMessage) -> (bool, Option<String>) {
+    fn handle_inbound(&mut self, msg: InboundMessage) -> bool {
         match msg {
-            InboundMessage::Config { state, interfaces } => {
+            InboundMessage::Config { state, .. } => {
                 self.state = state;
-                if !interfaces.is_empty() {
-                    self.interfaces = interfaces;
-                }
                 self.sync_all_widgets();
-                self.refresh_settings_if_open();
             }
             InboundMessage::Telemetry {
                 ts,
@@ -349,7 +329,16 @@ impl AppState {
                 }
             }
             InboundMessage::Cmd { action, widget_id } => match action.as_str() {
-                "open_settings" => return (false, Some(widget_id)),
+                "open_settings" => {
+                    send_outbound(&OutboundMessage::Action {
+                        action: "open_studio",
+                        widget_id: if widget_id.is_empty() {
+                            None
+                        } else {
+                            Some(widget_id.as_str())
+                        },
+                    });
+                }
                 "reset_positions" => {
                     for cfg in self.state.widgets.values_mut() {
                         cfg.x = -1;
@@ -358,65 +347,11 @@ impl AppState {
                     self.sync_all_widgets();
                     self.emit_state_now();
                 }
-                "quit" => return (true, None),
+                "quit" => return true,
                 _ => {}
             },
         }
-        (false, None)
-    }
-}
-
-/// Create (if needed), populate, and bring the native Widget Settings window to the front
-/// without holding `APP.borrow_mut()` across synchronous Win32 window creation / activation calls.
-fn open_settings_detached(focus_id: &str) {
-    let needs_create = APP.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|app| app.settings.is_none())
-            .unwrap_or(false)
-    });
-
-    if needs_create {
-        match settings_ui::create_settings_window() {
-            Ok(sw) => {
-                APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        if app.settings.is_none() {
-                            app.settings = Some(sw);
-                        } else {
-                            sw.destroy();
-                        }
-                    } else {
-                        sw.destroy();
-                    }
-                });
-            }
-            Err(err) => {
-                eprintln!("Failed creating Widget Settings window: {err}");
-                return;
-            }
-        }
-    }
-
-    let hwnd_opt = APP.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let app = borrow.as_mut()?;
-        let sw = app.settings.as_mut()?;
-        if !focus_id.is_empty() && app.state.widgets.contains_key(focus_id) {
-            sw.selected_widget_id = focus_id.to_string();
-        } else if sw.selected_widget_id.is_empty()
-            || !app.state.widgets.contains_key(&sw.selected_widget_id)
-        {
-            if let Some(first) = app.state.widgets.keys().next() {
-                sw.selected_widget_id = first.clone();
-            }
-        }
-        settings_ui::sync_controls(sw, &app.state, &app.interfaces);
-        Some(sw.hwnd)
-    });
-
-    if let Some(hwnd) = hwnd_opt {
-        settings_ui::bring_settings_to_front(hwnd);
+        false
     }
 }
 
@@ -429,7 +364,6 @@ unsafe extern "system" fn ipc_wnd_proc(
     match msg {
         WM_APP_IPC => {
             let mut should_quit = false;
-            let mut open_settings_id: Option<String> = None;
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     let pending: Vec<InboundMessage> = {
@@ -437,20 +371,13 @@ unsafe extern "system" fn ipc_wnd_proc(
                         q.drain(..).collect()
                     };
                     for item in pending {
-                        let (quit, focus) = app.handle_inbound(item);
-                        if focus.is_some() {
-                            open_settings_id = focus;
-                        }
-                        if quit {
+                        if app.handle_inbound(item) {
                             should_quit = true;
                             break;
                         }
                     }
                 }
             });
-            if let Some(focus_id) = open_settings_id {
-                open_settings_detached(&focus_id);
-            }
             if should_quit {
                 PostQuitMessage(0);
             }
@@ -571,6 +498,7 @@ unsafe extern "system" fn widget_wnd_proc(
         WM_LBUTTONDBLCLK => {
             send_outbound(&OutboundMessage::Action {
                 action: "open_dashboard",
+                widget_id: None,
             });
             LRESULT(0)
         }
@@ -600,11 +528,15 @@ fn apply_context_menu_cmd(wid: &str, cmd: i32) {
     if cmd == window::CMD_OPEN_DASHBOARD {
         send_outbound(&OutboundMessage::Action {
             action: "open_dashboard",
+            widget_id: None,
         });
         return;
     }
     if cmd == window::CMD_OPEN_SETTINGS {
-        open_settings_detached(wid);
+        send_outbound(&OutboundMessage::Action {
+            action: "open_studio",
+            widget_id: Some(wid),
+        });
         return;
     }
 
@@ -626,16 +558,16 @@ fn apply_context_menu_cmd(wid: &str, cmd: i32) {
                     window::CMD_RANGE_7D => cfg.set_opt("range", serde_json::json!("7d")),
                     window::CMD_RANGE_30D => cfg.set_opt("range", serde_json::json!("30d")),
                     window::CMD_PRESET_TRANSPARENT => {
-                        settings_ui::apply_style_preset(cfg, settings_ui::ID_BTN_PRESET_TRANS);
+                        apply_style_preset(cfg, StylePreset::Transparent);
                     }
                     window::CMD_PRESET_DARK_GLASS => {
-                        settings_ui::apply_style_preset(cfg, settings_ui::ID_BTN_PRESET_DARK);
+                        apply_style_preset(cfg, StylePreset::DarkGlass);
                     }
                     window::CMD_PRESET_SOLID_DARK => {
-                        settings_ui::apply_style_preset(cfg, settings_ui::ID_BTN_PRESET_SOLID);
+                        apply_style_preset(cfg, StylePreset::SolidDark);
                     }
                     window::CMD_PRESET_LIGHT_GLASS => {
-                        settings_ui::apply_style_preset(cfg, settings_ui::ID_BTN_PRESET_LIGHT);
+                        apply_style_preset(cfg, StylePreset::LightGlass);
                     }
                     window::CMD_PIN_TASKBAR => cfg.pin_above_taskbar = !cfg.pin_above_taskbar,
                     window::CMD_ALWAYS_ON_TOP => cfg.always_on_top = !cfg.always_on_top,
@@ -647,415 +579,39 @@ fn apply_context_menu_cmd(wid: &str, cmd: i32) {
             }
             app.sync_widget(wid);
             app.reconcile_fps_monitor();
-            app.refresh_settings_if_open();
             app.emit_state_now();
         }
     });
 }
 
-unsafe extern "system" fn settings_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match msg {
-        WM_CLOSE => {
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    if app.dirty {
-                        app.emit_state_now();
-                    }
-                    if let Some(sw) = app.settings.as_ref() {
-                        settings_ui::hide_settings(sw);
-                    }
-                }
-            });
-            send_outbound(&OutboundMessage::SettingsClosed);
-            LRESULT(0)
-        }
-        WM_HSCROLL => {
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    let (populating, wid) = match app.settings.as_ref() {
-                        Some(sw) => (sw.populating, sw.selected_widget_id.clone()),
-                        None => return,
-                    };
-                    if populating || wid.is_empty() {
-                        return;
-                    }
-                    let opacity = settings_ui::read_slider(hwnd, settings_ui::ID_SLD_OPACITY)
-                        .clamp(0, 100) as u8;
-                    let font_pct = settings_ui::read_slider(hwnd, settings_ui::ID_SLD_FONT)
-                        .clamp(70, 200);
-                    let radius = settings_ui::read_slider(hwnd, settings_ui::ID_SLD_RADIUS)
-                        .clamp(0, 24);
-                    if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                        cfg.bg_opacity = opacity;
-                        cfg.font_scale = (font_pct as f32) / 100.0;
-                        cfg.corner_radius = radius;
-                    }
-                    app.sync_widget(&wid);
-                    app.refresh_settings_if_open();
-                    app.mark_dirty_debounced();
-                }
-            });
-            LRESULT(0)
-        }
-        WM_COMMAND => {
-            let ctrl_id = loword(wparam.0) as i32;
-            let notify = hiword(wparam.0) as u32;
-
-            // Color picker buttons need to release APP borrow before opening modal ChooseColorW.
-            if matches!(
-                ctrl_id,
-                settings_ui::ID_BTN_BG_COLOR
-                    | settings_ui::ID_BTN_TEXT_COLOR
-                    | settings_ui::ID_BTN_DOWN_COLOR
-                    | settings_ui::ID_BTN_UP_COLOR
-            ) {
-                let info = APP.with(|cell| {
-                    let borrow = cell.borrow();
-                    let app = borrow.as_ref()?;
-                    let sw = app.settings.as_ref()?;
-                    let wid = sw.selected_widget_id.clone();
-                    let cfg = app.state.widgets.get(&wid)?;
-                    let cur = match ctrl_id {
-                        settings_ui::ID_BTN_BG_COLOR => cfg.bg_color.clone(),
-                        settings_ui::ID_BTN_TEXT_COLOR => cfg.text_color.clone(),
-                        settings_ui::ID_BTN_DOWN_COLOR => {
-                            if cfg.kind == "net_speed" {
-                                cfg.download_color.clone()
-                            } else {
-                                cfg.accent_color.clone()
-                            }
-                        }
-                        _ => cfg.upload_color.clone(),
-                    };
-                    Some((wid, cur, sw.custom_colors))
-                });
-                if let Some((wid, cur_hex, mut custom)) = info {
-                    if let Some(picked) = settings_ui::pick_color_dialog(hwnd, &cur_hex, &mut custom)
-                    {
-                        APP.with(|cell| {
-                            if let Some(app) = cell.borrow_mut().as_mut() {
-                                if let Some(sw) = app.settings.as_mut() {
-                                    sw.custom_colors = custom;
-                                }
-                                if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                    match ctrl_id {
-                                        settings_ui::ID_BTN_BG_COLOR => cfg.bg_color = picked,
-                                        settings_ui::ID_BTN_TEXT_COLOR => cfg.text_color = picked,
-                                        settings_ui::ID_BTN_DOWN_COLOR => {
-                                            if cfg.kind == "net_speed" {
-                                                cfg.download_color = picked;
-                                            } else {
-                                                cfg.accent_color = picked;
-                                            }
-                                        }
-                                        _ => cfg.upload_color = picked,
-                                    }
-                                }
-                                app.sync_widget(&wid);
-                                app.refresh_settings_if_open();
-                                app.emit_state_now();
-                            }
-                        });
-                    }
-                }
-                return LRESULT(0);
-            }
-
-            if ctrl_id == settings_ui::ID_BTN_CLOSE {
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                return LRESULT(0);
-            }
-
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    let populating = app.settings.as_ref().map(|s| s.populating).unwrap_or(true);
-                    if populating {
-                        return;
-                    }
-
-                    if ctrl_id == settings_ui::ID_WIDGET_LIST && notify == LBN_SELCHANGE {
-                        if let Some(idx) = settings_ui::read_selected_list_index(hwnd) {
-                            if let Some(sw) = app.settings.as_mut() {
-                                if let Some(next_id) = sw.widget_ids.get(idx).cloned() {
-                                    sw.selected_widget_id = next_id;
-                                    settings_ui::sync_controls(sw, &app.state, &app.interfaces);
-                                }
-                            }
-                        }
-                        return;
-                    }
-
-                    if ctrl_id == settings_ui::ID_BTN_RESET_POS {
-                        for cfg in app.state.widgets.values_mut() {
-                            cfg.x = -1;
-                            cfg.y = -1;
-                        }
-                        app.sync_all_widgets();
-                        app.emit_state_now();
-                        return;
-                    }
-
-                    if ctrl_id == settings_ui::ID_BTN_HIDE_ALL {
-                        for cfg in app.state.widgets.values_mut() {
-                            cfg.visible = false;
-                        }
-                        app.sync_all_widgets();
-                        app.refresh_settings_if_open();
-                        app.emit_state_now();
-                        return;
-                    }
-
-                    let wid = match app.settings.as_ref() {
-                        Some(sw) if !sw.selected_widget_id.is_empty() => {
-                            sw.selected_widget_id.clone()
-                        }
-                        _ => return,
-                    };
-
-                    let mut changed = false;
-                    match ctrl_id {
-                        settings_ui::ID_CHK_VISIBLE => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.visible =
-                                    settings_ui::read_check(hwnd, settings_ui::ID_CHK_VISIBLE);
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CMB_SIZE if notify == CBN_SELCHANGE => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.size = match settings_ui::read_combo(hwnd, ctrl_id) {
-                                    1 => "medium",
-                                    2 => "large",
-                                    _ => "small",
-                                }
-                                .to_string();
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CMB_LAYOUT if notify == CBN_SELCHANGE => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                let idx = settings_ui::read_combo(hwnd, ctrl_id);
-                                match cfg.kind.as_str() {
-                                    "system_hud" => {
-                                        cfg.layout = match idx {
-                                            0 => "compact",
-                                            2 => "expanded",
-                                            _ => "card",
-                                        }
-                                        .to_string();
-                                        changed = true;
-                                    }
-                                    "net_speed" | "cpu_ram_pill" | "gpu_pill" | "cpu_cores" | "fps_badge" => {
-                                        cfg.layout = if idx == 1 {
-                                            "stacked"
-                                        } else {
-                                            "horizontal"
-                                        }
-                                        .to_string();
-                                        changed = true;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        settings_ui::ID_CMB_REFRESH if notify == CBN_SELCHANGE => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.refresh_ms = match settings_ui::read_combo(hwnd, ctrl_id) {
-                                    0 => 500,
-                                    1 => 1000,
-                                    _ => 2000,
-                                };
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_BTN_PRESET_TRANS
-                        | settings_ui::ID_BTN_PRESET_DARK
-                        | settings_ui::ID_BTN_PRESET_SOLID
-                        | settings_ui::ID_BTN_PRESET_LIGHT => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                settings_ui::apply_style_preset(cfg, ctrl_id);
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CHK_PIN_TASKBAR => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.pin_above_taskbar = settings_ui::read_check(hwnd, ctrl_id);
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CHK_TOPMOST => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.always_on_top = settings_ui::read_check(hwnd, ctrl_id);
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CHK_LOCKED => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.locked = settings_ui::read_check(hwnd, ctrl_id);
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CHK_CLICK_THROUGH => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.click_through = settings_ui::read_check(hwnd, ctrl_id);
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CHK_SNAP => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.snap_to_edges = settings_ui::read_check(hwnd, ctrl_id);
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CMB_NET_UNIT if notify == CBN_SELCHANGE => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                let unit = if settings_ui::read_combo(hwnd, ctrl_id) == 1 {
-                                    "bits"
-                                } else {
-                                    "bytes"
-                                };
-                                cfg.set_opt("unit", serde_json::json!(unit));
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CHK_NET_ARROWS => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.set_opt(
-                                    "show_arrows",
-                                    serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)),
-                                );
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CMB_NET_NIC if notify == CBN_SELCHANGE => {
-                            let idx = settings_ui::read_combo(hwnd, ctrl_id);
-                            let nic = app
-                                .settings
-                                .as_ref()
-                                .and_then(|s| s.nic_values.get(idx))
-                                .cloned()
-                                .unwrap_or_else(|| "auto".to_string());
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.set_opt("interface", serde_json::json!(nic));
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CHK_HUD_CPU => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.set_opt("show_cpu", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CHK_HUD_RAM => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.set_opt("show_ram", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CHK_HUD_GPU => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.set_opt("show_gpu", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CHK_HUD_NET => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.set_opt("show_network", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CHK_HUD_DISK => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.set_opt("show_disk", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CHK_HUD_TOP => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.set_opt("show_top_process", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CHK_HUD_FPS => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.set_opt("show_fps", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CHK_HUD_BARS => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                cfg.set_opt("show_bars", serde_json::json!(settings_ui::read_check(hwnd, ctrl_id)));
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CMB_PROC_SORT if notify == CBN_SELCHANGE => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                let sort = if settings_ui::read_combo(hwnd, ctrl_id) == 1 {
-                                    "memory"
-                                } else {
-                                    "cpu"
-                                };
-                                cfg.set_opt("sort_by", serde_json::json!(sort));
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CMB_GPU_IDX if notify == CBN_SELCHANGE => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                let idx = settings_ui::read_combo(hwnd, ctrl_id);
-                                cfg.set_opt("gpu_index", serde_json::json!(idx));
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CMB_SPARK_METRIC if notify == CBN_SELCHANGE => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                let metric = match settings_ui::read_combo(hwnd, ctrl_id) {
-                                    1 => "ram",
-                                    2 => "gpu",
-                                    3 => "network",
-                                    4 => "all",
-                                    _ => "cpu",
-                                };
-                                cfg.set_opt("metric", serde_json::json!(metric));
-                                changed = true;
-                            }
-                        }
-                        settings_ui::ID_CMB_HIST_RANGE if notify == CBN_SELCHANGE => {
-                            if let Some(cfg) = app.state.widgets.get_mut(&wid) {
-                                let range = match settings_ui::read_combo(hwnd, ctrl_id) {
-                                    0 => "1h",
-                                    2 => "7d",
-                                    3 => "30d",
-                                    _ => "24h",
-                                };
-                                cfg.set_opt("range", serde_json::json!(range));
-                                changed = true;
-                            }
-                        }
-                        _ => {}
-                    }
-
-                    if changed {
-                        app.sync_widget(&wid);
-                        app.reconcile_fps_monitor();
-                        app.refresh_settings_if_open();
-                        app.emit_state_now();
-                    }
-                }
-            });
-            LRESULT(0)
-        }
-        _ => settings_ui::default_settings_wnd_proc(hwnd, msg, wparam, lparam),
+fn parse_studio_mode() -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    if !args.iter().any(|a| a == "--studio") {
+        return None;
     }
+    let mut focus = String::new();
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--widget" && i + 1 < args.len() {
+            focus = args[i + 1].clone();
+            break;
+        }
+        i += 1;
+    }
+    Some(focus)
 }
 
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    if let Some(focus_widget_id) = parse_studio_mode() {
+        studio::run_studio(focus_widget_id);
+        return;
+    }
+
+    unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
@@ -1069,10 +625,6 @@ fn main() {
 
     if let Err(err) = window::register_widget_class(widget_wnd_proc) {
         eprintln!("Failed to register widget window class: {err}");
-        return;
-    }
-    if let Err(err) = settings_ui::register_settings_class(settings_wnd_proc) {
-        eprintln!("Failed to register settings window class: {err}");
         return;
     }
 
@@ -1119,16 +671,14 @@ fn main() {
             msg_hwnd,
             renderer,
             state: WidgetsState {
-                version: 1,
+                version: 2,
                 widgets: Default::default(),
             },
-            interfaces: Vec::new(),
             telemetry: TelemetrySnapshot::default(),
             fps_monitor: FpsMonitor::new(),
             fps_timer_active: false,
             windows: HashMap::new(),
             hwnd_to_id: HashMap::new(),
-            settings: None,
             ipc_queue,
             dirty: false,
         });
@@ -1203,9 +753,6 @@ fn main() {
             app.fps_monitor.stop();
             for win in app.windows.values() {
                 win.destroy();
-            }
-            if let Some(sw) = app.settings {
-                sw.destroy();
             }
         }
     });

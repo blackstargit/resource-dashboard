@@ -1071,6 +1071,34 @@ def test_widget_maker_v2_custom_blocks_crud_and_live_ipc():
             hub.stop()
 
 
+def test_widget_studio_on_demand_launch_and_reuse():
+    from app.desktop.widgets import RustWidgetHost, WidgetConfigStore, find_widgets_executable
+
+    exe = find_widgets_executable()
+    if os.name != "nt" or exe is None:
+        return
+
+    tmp_dir = Path(tempfile.mkdtemp())
+    store = WidgetConfigStore(path=tmp_dir / "widgets.json")
+    host = RustWidgetHost(store=store, exe_path=exe)
+    try:
+        assert host.open_settings("net_speed") is True
+        assert host._studio_proc is not None and host._studio_proc.poll() is None
+        # Overlay host must remain off while all widgets are hidden.
+        assert host._proc is None
+        first_pid = host._studio_proc.pid
+
+        time.sleep(0.5)
+        assert host._studio_proc is not None and host._studio_proc.poll() is None
+
+        # Opening Studio again must reuse and focus the same process instead of duplicating it.
+        assert host.open_settings("system_hud") is True
+        assert host._studio_proc is not None and host._studio_proc.pid == first_pid
+    finally:
+        host.detach_hub()
+    assert host._studio_proc is None
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

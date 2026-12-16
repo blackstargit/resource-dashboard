@@ -431,7 +431,7 @@ pub fn show_widget_context_menu(hwnd: HWND, cfg: &WidgetConfig) -> i32 {
             w!("Click-Through"),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS as usize, w!("Widget Settings..."));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS as usize, w!("Widget Studio..."));
         let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_DASHBOARD as usize, w!("Open Dashboard"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE as usize, w!("Hide Widget"));
 

@@ -195,6 +195,10 @@ class RustWidgetHost:
         self._proc: subprocess.Popen[str] | None = None
         self._job_handle: int | None = None
         self._reader_thread: threading.Thread | None = None
+        self._studio_proc: subprocess.Popen[str] | None = None
+        self._studio_job_handle: int | None = None
+        self._studio_write_lock = threading.Lock()
+        self._last_telemetry_payload: dict[str, Any] | None = None
         self._settings_open: bool = False
         self._stopping: bool = False
         self._restart_attempts: int = 0
@@ -229,7 +233,7 @@ class RustWidgetHost:
 
     def detach_hub(self) -> None:
         with self._lock:
-            if self._stopping and self._hub is None and self._proc is None:
+            if self._stopping and self._hub is None and self._proc is None and self._studio_proc is None:
                 return
             self._stopping = True
             self._unsubscribe_unlocked()
@@ -237,6 +241,7 @@ class RustWidgetHost:
             self._hub = None
             self._settings_open = False
         self._terminate_process()
+        self._terminate_studio()
 
     # ── Widget actions (called from tray or proxies) ──────────────────────────
 
@@ -265,27 +270,77 @@ class RustWidgetHost:
             self._reconcile_unlocked()
             if was_running and self._proc is not None and self._proc.poll() is None:
                 self._send_config_unlocked(refresh_interfaces=False)
+            self._send_studio_config_unlocked(refresh_interfaces=False)
         return bool(updated["visible"])
 
     def open_settings(self, widget_id: str | None = None) -> bool:
+        """Launch or focus the on-demand `rd-widgets.exe --studio` native UI."""
         with self._lock:
-            if not self.is_available():
-                logger.warning("rd-widgets.exe not found; cannot open Widget Settings.")
+            exe = self.executable_path()
+            if exe is None:
+                logger.warning("rd-widgets.exe not found; cannot open Widget Studio.")
                 return False
+
+            if self._studio_proc is not None and self._studio_proc.poll() is None:
+                _allow_set_foreground(self._studio_proc.pid)
+                self._send_studio_config_unlocked(refresh_interfaces=True)
+                self._send_to_studio(
+                    self._studio_proc,
+                    {
+                        "type": "cmd",
+                        "action": "focus",
+                        "widget_id": widget_id or "",
+                    },
+                )
+                return True
+
+            cmd = [str(exe), "--studio"]
+            if widget_id:
+                cmd.extend(["--widget", widget_id])
+
+            kwargs: dict[str, Any] = {}
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    cwd=str(exe.parent),
+                    **kwargs,
+                )
+            except Exception as exc:
+                logger.error("Failed launching Widget Studio (%s): %s", exe, exc)
+                return False
+
+            self._studio_proc = proc
+            self._studio_job_handle = _attach_kill_on_close_job(proc)
             self._settings_open = True
-            was_running = self._proc is not None and self._proc.poll() is None
-            if not self._ensure_process_unlocked():
-                self._settings_open = False
-                return False
-            if self._proc is not None:
-                _allow_set_foreground(self._proc.pid)
-            if was_running:
-                self._send_config_unlocked(refresh_interfaces=True)
-            self._send_unlocked({
-                "type": "cmd",
-                "action": "open_settings",
-                "widget_id": widget_id or "",
-            })
+            _allow_set_foreground(proc.pid)
+            logger.info("Started Widget Studio %s --studio (pid=%d)", exe.name, proc.pid)
+
+            self._send_studio_config_unlocked(refresh_interfaces=True)
+            if self._last_telemetry_payload is not None:
+                self._send_to_studio(proc, self._last_telemetry_payload)
+
+            threading.Thread(
+                target=self._read_studio_stdout_loop,
+                args=(proc,),
+                name="rd-studio-stdout",
+                daemon=True,
+            ).start()
+            threading.Thread(
+                target=self._read_stderr_loop,
+                args=(proc,),
+                name="rd-studio-stderr",
+                daemon=True,
+            ).start()
             return True
 
     def hide_all(self) -> None:
@@ -293,6 +348,7 @@ class RustWidgetHost:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 self._send_config_unlocked()
+            self._send_studio_config_unlocked(refresh_interfaces=False)
             self._reconcile_unlocked()
 
     def reset_positions(self) -> None:
@@ -301,6 +357,7 @@ class RustWidgetHost:
             if self._proc is not None and self._proc.poll() is None:
                 self._send_config_unlocked()
                 self._send_unlocked({"type": "cmd", "action": "reset_positions"})
+            self._send_studio_config_unlocked(refresh_interfaces=False)
 
     # ── Internal orchestration ────────────────────────────────────────────────
 
@@ -353,10 +410,10 @@ class RustWidgetHost:
         return frozenset(topics), interval_s, net_iface, want_procs, proc_limit, proc_sort
 
     def _reconcile_unlocked(self) -> None:
-        """Align child process and TelemetryHub subscription with current widget state."""
+        """Align overlay child process and TelemetryHub subscription with current widget state."""
         state = self.store.snapshot()
         any_visible = any(w.get("visible") for w in state["widgets"].values())
-        should_run = (not self._stopping) and (any_visible or self._settings_open)
+        should_run = (not self._stopping) and any_visible
 
         if not should_run:
             self._unsubscribe_unlocked()
@@ -652,17 +709,63 @@ class RustWidgetHost:
                         pass
             _close_job_handle(job)
 
-    def _send_config_unlocked(self, *, refresh_interfaces: bool = False) -> None:
+    def _terminate_studio(self) -> None:
+        with self._lock:
+            self._terminate_studio_unlocked()
+
+    def _terminate_studio_unlocked(self) -> None:
+        proc = self._studio_proc
+        job = self._studio_job_handle
+        self._studio_proc = None
+        self._studio_job_handle = None
+        self._settings_open = False
+
+        if proc is None:
+            _close_job_handle(job)
+            return
+
+        try:
+            if proc.poll() is None:
+                self._send_to_studio(proc, {"type": "cmd", "action": "quit"})
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+        except Exception as exc:
+            logger.debug("Error stopping Widget Studio: %s", exc)
+        finally:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            _close_job_handle(job)
+
+    def _config_payload_unlocked(self, *, refresh_interfaces: bool = False) -> dict[str, Any]:
         state = self.store.snapshot()
         now = time.monotonic()
         if refresh_interfaces or not self._cached_interfaces or (now - self._interfaces_mono) >= 30.0:
             self._cached_interfaces = [item["name"] for item in list_network_interfaces()]
             self._interfaces_mono = now
-        self._send_unlocked({
+        return {
             "type": "config",
             "state": state,
             "interfaces": list(self._cached_interfaces),
-        })
+        }
+
+    def _send_config_unlocked(self, *, refresh_interfaces: bool = False) -> None:
+        self._send_unlocked(self._config_payload_unlocked(refresh_interfaces=refresh_interfaces))
+
+    def _send_studio_config_unlocked(self, *, refresh_interfaces: bool = False) -> None:
+        proc = self._studio_proc
+        if proc is None or proc.poll() is not None:
+            return
+        self._send_to_studio(proc, self._config_payload_unlocked(refresh_interfaces=refresh_interfaces))
 
     def _send_unlocked(self, message: dict[str, Any]) -> None:
         proc = self._proc
@@ -681,16 +784,30 @@ class RustWidgetHost:
             except OSError:
                 pass
 
+    def _send_to_studio(self, proc: subprocess.Popen[str], message: dict[str, Any]) -> None:
+        if proc.stdin is None:
+            return
+        line = json.dumps(message, separators=(",", ":")) + "\n"
+        with self._studio_write_lock:
+            try:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            except OSError:
+                pass
+
     def _on_telemetry_snapshot(self, snapshot: dict[str, Any]) -> None:
         with self._lock:
             proc = self._proc
+            studio = self._studio_proc
             custom_sampler = self._custom_nic_sampler
             want_procs = self._want_top_processes
             proc_limit = self._top_procs_limit
             proc_sort = self._top_procs_sort
             last_procs_mono = self._top_procs_mono
             cached_procs = self._top_procs_cache
-        if proc is None or proc.poll() is not None:
+        proc_alive = proc is not None and proc.poll() is None
+        studio_alive = studio is not None and studio.poll() is None
+        if not proc_alive and not studio_alive:
             return
 
         payload: dict[str, Any] = {
@@ -728,7 +845,11 @@ class RustWidgetHost:
                     logger.debug("Widget top-process sample failed: %s", exc)
             payload["top_processes"] = cached_procs
 
-        self._send_to_proc(proc, payload)
+        self._last_telemetry_payload = payload
+        if proc_alive and proc is not None:
+            self._send_to_proc(proc, payload)
+        if studio_alive and studio is not None:
+            self._send_to_studio(studio, payload)
 
     def _read_stderr_loop(self, proc: subprocess.Popen[str]) -> None:
         if proc.stderr is None:
@@ -761,27 +882,76 @@ class RustWidgetHost:
         finally:
             self._handle_child_exit(proc)
 
-    def _handle_child_message(self, msg: dict[str, Any]) -> None:
+    def _read_studio_stdout_loop(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stdout is None:
+            return
+        try:
+            for raw in proc.stdout:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    logger.warning("Ignoring malformed rd-studio message: %s", line[:120])
+                    continue
+                if isinstance(msg, dict):
+                    self._handle_child_message(msg, from_studio=True)
+        except OSError:
+            pass
+        finally:
+            self._handle_studio_exit(proc)
+
+    def _handle_studio_exit(self, proc: subprocess.Popen[str]) -> None:
+        with self._lock:
+            if self._studio_proc is not proc:
+                return
+            self._studio_proc = None
+            _close_job_handle(self._studio_job_handle)
+            self._studio_job_handle = None
+            self._settings_open = False
+            logger.info("Widget Studio closed (0 MB idle).")
+
+    def _handle_child_message(self, msg: dict[str, Any], *, from_studio: bool = False) -> None:
         msg_type = msg.get("type")
         if msg_type == "ready":
-            self._restart_attempts = 0
-            logger.info("rd-widgets ready (version=%s)", msg.get("version", "unknown"))
+            if not from_studio:
+                self._restart_attempts = 0
+            logger.info(
+                "%s ready (version=%s)",
+                "rd-studio" if from_studio else "rd-widgets",
+                msg.get("version", "unknown"),
+            )
         elif msg_type == "state_changed":
             new_state = msg.get("state")
             if isinstance(new_state, dict):
                 self.store.replace_state(new_state)
                 with self._lock:
+                    was_running = self._proc is not None and self._proc.poll() is None
                     self._reconcile_unlocked()
+                    if from_studio:
+                        if was_running and self._proc is not None and self._proc.poll() is None:
+                            self._send_config_unlocked(refresh_interfaces=False)
+                    else:
+                        self._send_studio_config_unlocked(refresh_interfaces=False)
         elif msg_type == "settings_closed":
             with self._lock:
                 self._settings_open = False
-                self._reconcile_unlocked()
         elif msg_type == "action":
-            if msg.get("action") == "open_dashboard" and self._on_open_dashboard is not None:
+            action = msg.get("action")
+            if action == "open_dashboard" and self._on_open_dashboard is not None:
                 try:
                     self._on_open_dashboard()
                 except Exception:
                     logger.exception("open_dashboard callback failed")
+            elif action == "open_studio":
+                wid = str(msg.get("widget_id") or "").strip() or None
+                threading.Thread(
+                    target=self.open_settings,
+                    args=(wid,),
+                    name="rd-open-studio",
+                    daemon=True,
+                ).start()
 
     def _handle_child_exit(self, proc: subprocess.Popen[str]) -> None:
         with self._lock:

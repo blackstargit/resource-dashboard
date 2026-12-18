@@ -331,6 +331,7 @@ class RustWidgetHost:
                 name="rd-studio-stderr",
                 daemon=True,
             ).start()
+            self._reconcile_unlocked()
             return True
 
     def hide_all(self) -> None:
@@ -403,26 +404,32 @@ class RustWidgetHost:
         """Align overlay child process and TelemetryHub subscription with current widget state."""
         state = self.store.snapshot()
         any_visible = any(w.get("visible") for w in state["widgets"].values())
-        should_run = (not self._stopping) and any_visible
+        studio_alive = self._studio_proc is not None and self._studio_proc.poll() is None
+        should_run_overlay = (not self._stopping) and any_visible
 
-        if not should_run:
-            self._unsubscribe_unlocked()
-            self._stop_history_thread_unlocked()
+        if should_run_overlay:
+            if not self._ensure_process_unlocked():
+                should_run_overlay = False
+        else:
             self._terminate_process_unlocked()
-            return
 
-        if not self._ensure_process_unlocked():
+        if self._stopping or (not should_run_overlay and not studio_alive):
             self._unsubscribe_unlocked()
             self._stop_history_thread_unlocked()
             return
 
-        self._reconcile_history_unlocked(state)
+        self._reconcile_history_unlocked(state, include_studio=studio_alive)
 
-        if not any_visible or self._hub is None:
+        if self._hub is None:
             self._unsubscribe_unlocked()
             return
 
         topics, interval_s, net_iface, want_procs, proc_limit, proc_sort = self._needed_telemetry(state)
+        if studio_alive:
+            topics = topics | frozenset({"cpu", "ram", "gpus", "network", "disk", "disks", "system"})
+            want_procs = True
+            proc_limit = max(proc_limit, 5)
+            interval_s = min(interval_s, 1.0)
         if proc_sort != self._top_procs_sort or proc_limit != self._top_procs_limit:
             self._top_procs_mono = 0.0
         self._want_top_processes = want_procs
@@ -466,8 +473,12 @@ class RustWidgetHost:
         self._sub = None
         self._sub_topics = frozenset()
 
-    def _reconcile_history_unlocked(self, state: dict[str, Any]) -> None:
+    def _reconcile_history_unlocked(
+        self, state: dict[str, Any], *, include_studio: bool = False
+    ) -> None:
         ranges: set[str] = set()
+        if include_studio:
+            ranges.add("24h")
         for wid, cfg in state.get("widgets", {}).items():
             if not cfg.get("visible"):
                 continue
@@ -519,8 +530,11 @@ class RustWidgetHost:
             with self._lock:
                 ranges = set(self._history_ranges)
                 proc = self._proc
+                studio = self._studio_proc
                 hub = self._hub
-            if not ranges or proc is None or proc.poll() is not None:
+            proc_alive = proc is not None and proc.poll() is None
+            studio_alive = studio is not None and studio.poll() is None
+            if not ranges or (not proc_alive and not studio_alive):
                 continue
             node_id = hub.node_id if hub is not None else config.NODE_ID
             cpu_count = os.cpu_count() or 1
@@ -533,7 +547,10 @@ class RustWidgetHost:
                     return
                 payload = self._build_history_payload(rk, cpu_count, gpu_count, node_id)
                 if payload is not None:
-                    self._send_to_proc(proc, payload)
+                    if proc_alive and proc is not None:
+                        self._send_to_proc(proc, payload)
+                    if studio_alive and studio is not None:
+                        self._send_to_studio(studio, payload)
 
     def _build_history_payload(
         self,
@@ -899,6 +916,8 @@ class RustWidgetHost:
             _close_job_handle(self._studio_job_handle)
             self._studio_job_handle = None
             logger.info("Widget Studio closed (0 MB idle).")
+            if not self._stopping:
+                self._reconcile_unlocked()
 
     def _handle_child_message(self, msg: dict[str, Any], *, from_studio: bool = False) -> None:
         msg_type = msg.get("type")

@@ -1,14 +1,17 @@
-use crate::format::{format_speed_compact, short_gpu_name};
 use crate::protocol::{
-    apply_style_preset, default_block, send_outbound, InboundMessage, OutboundMessage, StylePreset,
-    TelemetrySnapshot, WidgetConfig, WidgetsState,
+    apply_style_preset, default_block, send_outbound, CpuTelemetry, DiskTelemetry, DriveEntry,
+    FpsTelemetry, GpuTelemetry, HistoryAppEntry, HistoryRangeData, InboundMessage,
+    OutboundMessage, ProcessEntry, RamTelemetry, StylePreset, SystemTelemetry, TelemetrySnapshot,
+    WidgetConfig, WidgetsState,
 };
+use crate::renderer::D2DRenderer;
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea,
-    Sense, Stroke, Vec2,
+    self, Align, Color32, ColorImage, CornerRadius, FontId, Frame, Layout, Margin, RichText,
+    ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use std::collections::{HashSet, VecDeque};
 use std::io::BufRead;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -285,12 +288,6 @@ pub fn rgb_to_hex(rgb: [u8; 3]) -> String {
     format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
 }
 
-fn hex_to_color32(hex: &str, alpha_pct: u8) -> Color32 {
-    let [r, g, b] = hex_to_rgb(hex);
-    let a = ((alpha_pct.min(100) as f32 / 100.0) * 255.0).round() as u8;
-    Color32::from_rgba_unmultiplied(r, g, b, a)
-}
-
 pub fn slugify_widget_id(label: &str, existing: &HashSet<String>) -> String {
     let mut slug = String::new();
     let mut prev_us = false;
@@ -329,6 +326,7 @@ struct NewWidgetModal {
     open: bool,
     name: String,
     layout: String,
+    user_picked_layout: bool,
     template: StarterTemplate,
 }
 
@@ -338,6 +336,7 @@ impl Default for NewWidgetModal {
             open: false,
             name: "Widget Vertical".to_string(),
             layout: "vertical".to_string(),
+            user_picked_layout: false,
             template: StarterTemplate::VerticalSystemBar,
         }
     }
@@ -347,6 +346,9 @@ struct StudioApp {
     state: WidgetsState,
     interfaces: Vec<String>,
     telemetry: TelemetrySnapshot,
+    d2d: Option<D2DRenderer>,
+    preview_tex: Option<TextureHandle>,
+    preview_px: [usize; 2],
     selected_id: String,
     active_tab: StudioTab,
     expanded_blocks: HashSet<usize>,
@@ -370,6 +372,9 @@ impl StudioApp {
             },
             interfaces: Vec::new(),
             telemetry: TelemetrySnapshot::default(),
+            d2d: D2DRenderer::new().ok(),
+            preview_tex: None,
+            preview_px: [0, 0],
             selected_id: focus_widget_id,
             active_tab: StudioTab::Content,
             expanded_blocks: HashSet::new(),
@@ -618,6 +623,7 @@ impl StudioApp {
                 .min_size(Vec2::new(ui.available_width(), 34.0));
                 if ui.add(new_btn).clicked() {
                     self.new_modal.open = true;
+                    self.new_modal.user_picked_layout = false;
                 }
 
                 ui.add_space(14.0);
@@ -851,7 +857,7 @@ impl StudioApp {
 
                         ui.add_space(6.0);
 
-                        // Quick orientation toggle (promotes to custom composer if needed)
+                        // Unified orientation toggle (all widgets render through composer.rs)
                         let is_h = matches!(cfg.layout.as_str(), "horizontal" | "compact");
                         let is_e = cfg.layout == "expanded";
                         let is_v = !is_h && !is_e;
@@ -862,21 +868,14 @@ impl StudioApp {
                             && !is_h
                         {
                             cfg.layout = "horizontal".to_string();
-                            if !matches!(
-                                cfg.kind.as_str(),
-                                "net_speed" | "cpu_ram_pill" | "gpu_pill" | "fps_badge" | "cpu_cores"
-                            ) {
-                                cfg.kind = "custom".to_string();
-                            }
                             immediate_change = true;
                         }
                         if ui
                             .selectable_label(is_v, RichText::new("Vertical").size(12.0))
                             .clicked()
-                            && !is_v
+                            && (!is_v || cfg.layout != "vertical")
                         {
                             cfg.layout = "vertical".to_string();
-                            cfg.kind = "custom".to_string();
                             immediate_change = true;
                         }
                         if ui
@@ -885,9 +884,6 @@ impl StudioApp {
                             && !is_e
                         {
                             cfg.layout = "expanded".to_string();
-                            if cfg.kind != "system_hud" {
-                                cfg.kind = "custom".to_string();
-                            }
                             immediate_change = true;
                         }
 
@@ -1010,7 +1006,215 @@ impl StudioApp {
             });
     }
 
-    fn draw_live_preview(ui: &mut egui::Ui, cfg: &WidgetConfig, tel: &TelemetrySnapshot) {
+    /// Build a telemetry snapshot for 1:1 Direct2D preview: uses real live
+    /// telemetry for every field that has arrived, and fills only missing fields
+    /// with realistic sample values so every block is immediately visible.
+    fn preview_telemetry(&self) -> (TelemetrySnapshot, bool) {
+        let is_live = self.telemetry.ts > 0.0;
+        let mut snap = self.telemetry.clone();
+        if snap.cpu.is_none() {
+            snap.cpu = Some(CpuTelemetry {
+                percent: 24.0,
+                count: Some(16),
+                freq_mhz: Some(4200.0),
+                temp_celsius: None,
+                per_core_percent: vec![18.0, 32.0, 26.0, 44.0, 12.0, 22.0, 38.0, 15.0],
+            });
+        }
+        if snap.ram.is_none() {
+            snap.ram = Some(RamTelemetry {
+                used_gb: 14.2,
+                total_gb: 32.0,
+                percent: 44.4,
+                swap_used_gb: 0.4,
+                swap_total_gb: 4.0,
+            });
+        }
+        if snap.gpus.is_none() {
+            snap.gpus = Some(vec![GpuTelemetry {
+                gpu_id: 0,
+                name: "NVIDIA GeForce RTX 4070".to_string(),
+                load_percent: Some(38.0),
+                memory_used_gb: Some(4.2),
+                memory_total_gb: Some(12.0),
+                temp_celsius: Some(56.0),
+                power_w: Some(115.0),
+                power_limit_w: Some(200.0),
+                clock_sm_mhz: Some(2475),
+                fan_percent: Some(42),
+                error: None,
+                ..Default::default()
+            }]);
+        }
+        if snap.network.is_none() {
+            snap.network = Some(crate::protocol::NetworkTelemetry {
+                rx_bytes_s: 71_000.0,
+                tx_bytes_s: 587_000.0,
+                rx_total_gb: 2.20,
+                tx_total_gb: 1.29,
+                interface: "Ethernet".to_string(),
+            });
+        }
+        if snap.disk.is_none() {
+            snap.disk = Some(DiskTelemetry {
+                used_gb: 520.0,
+                total_gb: 1000.0,
+                free_gb: 480.0,
+                percent: 52.0,
+                ..Default::default()
+            });
+        }
+        if snap.disks.is_none() {
+            snap.disks = Some(vec![
+                DriveEntry {
+                    mount: "C:\\".to_string(),
+                    device: "C:".to_string(),
+                    used_gb: 520.0,
+                    total_gb: 1000.0,
+                    free_gb: 480.0,
+                    percent: 52.0,
+                    ..Default::default()
+                },
+                DriveEntry {
+                    mount: "D:\\".to_string(),
+                    device: "D:".to_string(),
+                    used_gb: 340.0,
+                    total_gb: 1000.0,
+                    free_gb: 660.0,
+                    percent: 34.0,
+                    ..Default::default()
+                },
+            ]);
+        }
+        if snap.top_processes.is_none() {
+            snap.top_processes = Some(vec![
+                ProcessEntry {
+                    pid: 4120,
+                    name: "chrome.exe".to_string(),
+                    group: "chrome".to_string(),
+                    cpu_percent: 11.4,
+                    memory_mb: 1420.0,
+                    gpu_memory_mb: Some(320.0),
+                },
+                ProcessEntry {
+                    pid: 8824,
+                    name: "code.exe".to_string(),
+                    group: "vscode".to_string(),
+                    cpu_percent: 6.2,
+                    memory_mb: 980.0,
+                    gpu_memory_mb: Some(140.0),
+                },
+                ProcessEntry {
+                    pid: 1204,
+                    name: "python.exe".to_string(),
+                    group: "dashboard".to_string(),
+                    cpu_percent: 3.1,
+                    memory_mb: 210.0,
+                    gpu_memory_mb: None,
+                },
+            ]);
+        }
+        if snap.fps.is_none() {
+            snap.fps = Some(FpsTelemetry {
+                fps: Some(144.0),
+                frametime_ms: Some(6.9),
+                low_1pct: Some(118.0),
+                pid: 0,
+                needs_admin: false,
+                active: true,
+            });
+        }
+        if snap.system.is_none() {
+            snap.system = Some(SystemTelemetry {
+                hostname: "WORKSTATION".to_string(),
+                uptime_seconds: 15_120,
+                battery_percent: None,
+                battery_plugged: None,
+                ..Default::default()
+            });
+        }
+        if snap.live_rings.cpu.is_empty() {
+            for v in [18.0, 22.0, 30.0, 26.0, 35.0, 28.0, 24.0, 31.0, 27.0, 24.0] {
+                snap.live_rings.cpu.push_back(v);
+            }
+        }
+        if snap.live_rings.ram.is_empty() {
+            for v in [42.0, 43.0, 44.0, 44.5, 44.0, 44.4] {
+                snap.live_rings.ram.push_back(v);
+            }
+        }
+        if snap.live_rings.gpu.is_empty() {
+            for v in [25.0, 32.0, 45.0, 40.0, 36.0, 38.0] {
+                snap.live_rings.gpu.push_back(v);
+            }
+        }
+        if snap.live_rings.net_rx.is_empty() {
+            for v in [25_000.0, 80_000.0, 140_000.0, 95_000.0, 71_000.0] {
+                snap.live_rings.net_rx.push_back(v);
+            }
+        }
+        for rk in ["1h", "24h", "7d", "30d"] {
+            snap.history_by_range
+                .entry(rk.to_string())
+                .or_insert_with(|| HistoryRangeData {
+                    range: rk.to_string(),
+                    samples: 24,
+                    cpu_series: vec![16.0, 22.0, 31.0, 25.0, 42.0, 28.0, 19.0, 24.0],
+                    ram_series: vec![42.0, 44.0, 47.0, 46.0, 50.0, 48.0, 45.0, 46.0],
+                    gpu_series: vec![10.0, 28.0, 52.0, 44.0, 61.0, 35.0, 18.0, 32.0],
+                    cpu_avg: Some(25.0),
+                    cpu_peak: Some(42.0),
+                    ram_avg: Some(46.0),
+                    ram_peak: Some(50.0),
+                    gpu_avg: Some(35.0),
+                    gpu_peak: Some(61.0),
+                    top_apps: vec![
+                        HistoryAppEntry {
+                            project: "chrome".to_string(),
+                            cpu_core_hours: 1.85,
+                            gpu_hours: 0.42,
+                            ram_avg_mb: 1400.0,
+                            gpu_mem_peak_mb: 420.0,
+                            active_hours: 3.5,
+                        },
+                        HistoryAppEntry {
+                            project: "vscode".to_string(),
+                            cpu_core_hours: 1.12,
+                            gpu_hours: 0.0,
+                            ram_avg_mb: 960.0,
+                            gpu_mem_peak_mb: 0.0,
+                            active_hours: 2.8,
+                        },
+                    ],
+                });
+        }
+        (snap, is_live)
+    }
+
+    fn draw_live_preview(&mut self, ui: &mut egui::Ui) {
+        let Some(cfg) = self.state.widgets.get(&self.selected_id).cloned() else {
+            return;
+        };
+        let (snap, is_live) = self.preview_telemetry();
+        let (w, h) = crate::widgets::widget_dimensions(&cfg, &snap);
+
+        // Render the exact Direct2D overlay pixels into an egui texture (1:1 WYSIWYG).
+        if let Some(d2d) = self.d2d.as_ref() {
+            if let Ok(rgba) = d2d.render_to_rgba(w, h, |r, wf, hf| {
+                crate::widgets::render_widget(r, &cfg, &snap, wf, hf)
+            }) {
+                let img = ColorImage::from_rgba_premultiplied([w as usize, h as usize], &rgba);
+                let opts = TextureOptions::NEAREST;
+                match self.preview_tex.as_mut() {
+                    Some(tex) => tex.set(img, opts),
+                    None => {
+                        self.preview_tex = Some(ui.ctx().load_texture("d2d_widget_preview", img, opts));
+                    }
+                }
+                self.preview_px = [w as usize, h as usize];
+            }
+        }
+
         Frame::new()
             .fill(Color32::from_rgb(13, 20, 36))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -1020,11 +1224,16 @@ impl StudioApp {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("LIVE PREVIEW")
+                        RichText::new("LIVE PREVIEW  (1:1 Direct2D)")
                             .size(10.5)
                             .strong()
                             .color(TEXT_MUTED),
                     );
+                    if is_live {
+                        ui.label(RichText::new("● LIVE").size(10.0).strong().color(ACCENT_EMERALD));
+                    } else {
+                        ui.label(RichText::new("○ SAMPLE").size(10.0).color(TEXT_MUTED));
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let orient = match cfg.layout.as_str() {
                             "horizontal" | "compact" => "Horizontal",
@@ -1033,7 +1242,7 @@ impl StudioApp {
                         };
                         ui.label(
                             RichText::new(format!(
-                                "{orient}  ·  {}  ·  Opacity {}%",
+                                "{orient}  ·  {w}×{h} px  ·  {}  ·  Opacity {}%",
                                 cfg.size.to_uppercase(),
                                 cfg.bg_opacity
                             ))
@@ -1042,363 +1251,73 @@ impl StudioApp {
                         );
                     });
                 });
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
-                // Simulated widget surface using real colors, opacity, and radius.
-                let bg = if cfg.bg_opacity == 0 {
-                    Color32::TRANSPARENT
-                } else {
-                    hex_to_color32(&cfg.bg_color, cfg.bg_opacity)
-                };
-                let text_col = hex_to_color32(&cfg.text_color, 100);
-                let accent_col = hex_to_color32(&cfg.accent_color, 100);
-                let dl_col = hex_to_color32(&cfg.download_color, 100);
-                let ul_col = hex_to_color32(&cfg.upload_color, 100);
-                let border = if cfg.bg_opacity == 0 {
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(148, 163, 184, 70))
-                } else {
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 35))
-                };
+                if let Some(tex) = &self.preview_tex {
+                    let nat_w = self.preview_px[0].max(1) as f32;
+                    let nat_h = self.preview_px[1].max(1) as f32;
+                    let max_w = (ui.available_width() - 8.0).max(80.0);
+                    let fit = (max_w / nat_w).min(1.0);
+                    let disp = Vec2::new((nat_w * fit).round(), (nat_h * fit).round());
 
-                let is_horiz = matches!(cfg.layout.as_str(), "horizontal" | "compact");
-
-                Frame::new()
-                    .fill(bg)
-                    .stroke(border)
-                    .corner_radius(CornerRadius::same(cfg.corner_radius.clamp(0, 24) as u8))
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        let blocks: Vec<serde_json::Value> = if cfg.blocks.is_empty() {
-                            vec![default_block("cpu")]
-                        } else {
-                            cfg.blocks.clone()
-                        };
-
-                        if is_horiz {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
-                                for (idx, blk) in blocks.iter().enumerate() {
-                                    if idx > 0 {
-                                        ui.label(
-                                            RichText::new("|")
-                                                .size(12.0)
-                                                .color(Color32::from_rgba_unmultiplied(
-                                                    148, 163, 184, 110,
-                                                )),
-                                        );
-                                    }
-                                    Self::draw_preview_block_inline(
-                                        ui, blk, tel, text_col, accent_col, dl_col, ul_col,
+                    // Draw a subtle desktop-like checkerboard stage behind transparent widgets.
+                    let stage_pad = Vec2::new(16.0, 14.0);
+                    let (stage_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(disp.x + stage_pad.x * 2.0, disp.y + stage_pad.y * 2.0),
+                        Sense::hover(),
+                    );
+                    let painter = ui.painter();
+                    painter.rect_filled(stage_rect, CornerRadius::same(8), Color32::from_rgb(18, 26, 44));
+                    if cfg.bg_opacity < 100 {
+                        let cell = 10.0;
+                        let cols = ((stage_rect.width() / cell).ceil() as usize).min(120);
+                        let rows = ((stage_rect.height() / cell).ceil() as usize).min(80);
+                        for r in 0..rows {
+                            for c in 0..cols {
+                                if (r + c) % 2 == 0 {
+                                    let x0 = stage_rect.min.x + (c as f32) * cell;
+                                    let y0 = stage_rect.min.y + (r as f32) * cell;
+                                    let rect = egui::Rect::from_min_max(
+                                        egui::pos2(x0, y0),
+                                        egui::pos2(
+                                            (x0 + cell).min(stage_rect.max.x),
+                                            (y0 + cell).min(stage_rect.max.y),
+                                        ),
                                     );
+                                    painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(24, 34, 56));
                                 }
-                            });
-                        } else {
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 4.0;
-                                for blk in &blocks {
-                                    Self::draw_preview_block_vertical(
-                                        ui, blk, tel, text_col, accent_col, dl_col, ul_col,
-                                    );
-                                }
-                            });
+                            }
                         }
-                    });
-            });
-    }
-
-    fn draw_preview_block_inline(
-        ui: &mut egui::Ui,
-        blk: &serde_json::Value,
-        tel: &TelemetrySnapshot,
-        text_col: Color32,
-        accent_col: Color32,
-        dl_col: Color32,
-        ul_col: Color32,
-    ) {
-        let kind = blk.get("type").and_then(|v| v.as_str()).unwrap_or("cpu");
-        match kind {
-            "cpu" => {
-                let pct = tel.cpu.as_ref().map(|c| c.percent).unwrap_or(24.0);
-                ui.label(RichText::new(format!("CPU {pct:.0}%")).size(12.5).strong().color(accent_col));
-            }
-            "ram" => {
-                let (u, t) = tel
-                    .ram
-                    .as_ref()
-                    .map(|r| (r.used_gb, r.total_gb))
-                    .unwrap_or((14.2, 32.0));
-                ui.label(RichText::new(format!("RAM {u:.1}/{t:.0}G")).size(12.5).color(text_col));
-            }
-            "gpu" => {
-                let (load, temp) = tel
-                    .gpus
-                    .as_ref()
-                    .and_then(|gs| gs.first())
-                    .map(|g| (g.load_percent.unwrap_or(38.0), g.temp_celsius.unwrap_or(56.0)))
-                    .unwrap_or((38.0, 56.0));
-                ui.label(
-                    RichText::new(format!("GPU {load:.0}% {temp:.0}°C"))
-                        .size(12.5)
-                        .color(accent_col),
-                );
-            }
-            "network" => {
-                let unit = blk.get("unit").and_then(|v| v.as_str()).unwrap_or("bytes");
-                let (rx, tx) = tel
-                    .network
-                    .as_ref()
-                    .map(|n| (n.rx_bytes_s, n.tx_bytes_s))
-                    .unwrap_or((12_400_000.0, 1_850_000.0));
-                ui.label(
-                    RichText::new(format!("↓{}", format_speed_compact(rx, unit)))
-                        .size(12.5)
-                        .strong()
-                        .color(dl_col),
-                );
-                ui.label(
-                    RichText::new(format!("↑{}", format_speed_compact(tx, unit)))
-                        .size(12.5)
-                        .strong()
-                        .color(ul_col),
-                );
-            }
-            "storage" => {
-                let pct = tel.disk.as_ref().map(|d| d.percent).unwrap_or(52.0);
-                ui.label(RichText::new(format!("SSD {pct:.0}%")).size(12.5).color(text_col));
-            }
-            "top_processes" => {
-                let top_name = tel
-                    .top_processes
-                    .as_ref()
-                    .and_then(|p| p.first())
-                    .map(|p| format!("{} {:.1}%", p.name, p.cpu_percent))
-                    .unwrap_or_else(|| "chrome.exe 11.4%".to_string());
-                ui.label(RichText::new(format!("TOP {top_name}")).size(12.0).color(text_col));
-            }
-            "fps" => {
-                let fps = tel.fps.as_ref().and_then(|f| f.fps).unwrap_or(144.0);
-                ui.label(RichText::new(format!("{fps:.0} FPS")).size(12.5).strong().color(ul_col));
-            }
-            "sparkline" => {
-                let m = blk.get("metric").and_then(|v| v.as_str()).unwrap_or("cpu");
-                ui.label(
-                    RichText::new(format!("~ {} Graph", m.to_uppercase()))
-                        .size(12.0)
-                        .color(accent_col),
-                );
-            }
-            "history_summary" => {
-                let r = blk.get("range").and_then(|v| v.as_str()).unwrap_or("24h");
-                ui.label(RichText::new(format!("HIST {r}")).size(12.0).color(accent_col));
-            }
-            "top_apps_history" => {
-                let r = blk.get("range").and_then(|v| v.as_str()).unwrap_or("24h");
-                ui.label(RichText::new(format!("APPS {r}")).size(12.0).color(text_col));
-            }
-            "system_info" => {
-                let host = tel
-                    .system
-                    .as_ref()
-                    .map(|s| s.hostname.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("WORKSTATION");
-                ui.label(RichText::new(host).size(12.0).color(text_col));
-            }
-            _ => {}
-        }
-    }
-
-    fn draw_preview_block_vertical(
-        ui: &mut egui::Ui,
-        blk: &serde_json::Value,
-        tel: &TelemetrySnapshot,
-        text_col: Color32,
-        accent_col: Color32,
-        dl_col: Color32,
-        ul_col: Color32,
-    ) {
-        let kind = blk.get("type").and_then(|v| v.as_str()).unwrap_or("cpu");
-        match kind {
-            "cpu" => {
-                let pct = tel.cpu.as_ref().map(|c| c.percent).unwrap_or(24.0);
-                let ghz = tel
-                    .cpu
-                    .as_ref()
-                    .and_then(|c| c.freq_mhz)
-                    .map(|m| format!(" · {:.1} GHz", m / 1000.0))
-                    .unwrap_or_else(|| " · 4.2 GHz".to_string());
-                let freq = if blk.get("show_freq").and_then(|v| v.as_bool()).unwrap_or(true) {
-                    ghz
-                } else {
-                    String::new()
-                };
-                ui.label(
-                    RichText::new(format!("CPU   {pct:.0}%{freq}"))
-                        .size(12.5)
-                        .strong()
-                        .color(accent_col),
-                );
-            }
-            "ram" => {
-                let (u, t, p) = tel
-                    .ram
-                    .as_ref()
-                    .map(|r| (r.used_gb, r.total_gb, r.percent))
-                    .unwrap_or((14.2, 32.0, 44.0));
-                ui.label(
-                    RichText::new(format!("RAM   {u:.1} / {t:.0} GB ({p:.0}%)"))
-                        .size(12.5)
-                        .color(text_col),
-                );
-            }
-            "gpu" => {
-                let gname = tel
-                    .gpus
-                    .as_ref()
-                    .and_then(|gs| gs.first())
-                    .map(|g| short_gpu_name(&g.name, 16))
-                    .unwrap_or_else(|| "RTX 4070".to_string());
-                let load = tel
-                    .gpus
-                    .as_ref()
-                    .and_then(|gs| gs.first())
-                    .and_then(|g| g.load_percent)
-                    .unwrap_or(38.0);
-                let temp = tel
-                    .gpus
-                    .as_ref()
-                    .and_then(|gs| gs.first())
-                    .and_then(|g| g.temp_celsius)
-                    .unwrap_or(56.0);
-                ui.label(
-                    RichText::new(format!("GPU   {gname}  {load:.0}%  {temp:.0}°C"))
-                        .size(12.5)
-                        .color(accent_col),
-                );
-            }
-            "network" => {
-                let unit = blk.get("unit").and_then(|v| v.as_str()).unwrap_or("bytes");
-                let (rx, tx) = tel
-                    .network
-                    .as_ref()
-                    .map(|n| (n.rx_bytes_s, n.tx_bytes_s))
-                    .unwrap_or((12_400_000.0, 1_850_000.0));
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("↓ {}", format_speed_compact(rx, unit)))
-                            .size(12.5)
-                            .strong()
-                            .color(dl_col),
-                    );
-                    ui.label(
-                        RichText::new(format!("↑ {}", format_speed_compact(tx, unit)))
-                            .size(12.5)
-                            .strong()
-                            .color(ul_col),
-                    );
-                });
-            }
-            "storage" => {
-                let pct = tel.disk.as_ref().map(|d| d.percent).unwrap_or(52.0);
-                let free = tel.disk.as_ref().map(|d| d.free_gb).unwrap_or(480.0);
-                ui.label(
-                    RichText::new(format!("DISK  C: {pct:.0}% used · {free:.0} GB free"))
-                        .size(12.0)
-                        .color(text_col),
-                );
-            }
-            "top_processes" => {
-                let count = blk.get("count").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
-                let shown = count.min(3);
-                ui.label(
-                    RichText::new(format!("TOP PROCESSES (showing {count})"))
-                        .size(10.5)
-                        .strong()
-                        .color(accent_col),
-                );
-                let samples = [
-                    ("chrome.exe", 11.4_f64, 1420.0_f64),
-                    ("code.exe", 6.2, 980.0),
-                    ("python.exe", 3.1, 210.0),
-                ];
-                for i in 0..shown {
-                    if let Some(p) = tel.top_processes.as_ref().and_then(|v| v.get(i)) {
-                        ui.label(
-                            RichText::new(format!(
-                                "  {}  {:.1}%  {:.0} MB",
-                                p.name, p.cpu_percent, p.memory_mb
-                            ))
-                            .size(11.5)
-                            .color(text_col),
-                        );
-                    } else {
-                        let (n, c, m) = samples[i % samples.len()];
-                        ui.label(
-                            RichText::new(format!("  {n}  {c:.1}%  {m:.0} MB"))
-                                .size(11.5)
-                                .color(text_col),
-                        );
                     }
+                    painter.rect_stroke(
+                        stage_rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0, Color32::from_rgb(38, 52, 76)),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    let img_rect = egui::Rect::from_center_size(stage_rect.center(), disp);
+                    painter.image(
+                        tex.id(),
+                        img_rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("Direct2D preview unavailable on this display.")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
                 }
-            }
-            "fps" => {
-                let fps = tel.fps.as_ref().and_then(|f| f.fps).unwrap_or(144.0);
-                ui.label(
-                    RichText::new(format!("FPS   {fps:.0} FPS  ·  6.9 ms"))
-                        .size(12.5)
-                        .strong()
-                        .color(ul_col),
-                );
-            }
-            "sparkline" => {
-                let m = blk.get("metric").and_then(|v| v.as_str()).unwrap_or("cpu");
-                ui.label(
-                    RichText::new(format!("LIVE SPARKLINE ({})", m.to_uppercase()))
-                        .size(11.5)
-                        .color(accent_col),
-                );
-            }
-            "history_summary" => {
-                let r = blk.get("range").and_then(|v| v.as_str()).unwrap_or("24h");
-                ui.label(
-                    RichText::new(format!("HISTORY ({r})  CPU avg 22% · RAM avg 48%"))
-                        .size(11.5)
-                        .color(accent_col),
-                );
-            }
-            "top_apps_history" => {
-                let r = blk.get("range").and_then(|v| v.as_str()).unwrap_or("24h");
-                let c = blk.get("count").and_then(|v| v.as_u64()).unwrap_or(5);
-                ui.label(
-                    RichText::new(format!("TOP APPS ({r}) · {c} rows"))
-                        .size(11.5)
-                        .color(text_col),
-                );
-            }
-            "system_info" => {
-                let host = tel
-                    .system
-                    .as_ref()
-                    .map(|s| s.hostname.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("WORKSTATION");
-                ui.label(
-                    RichText::new(format!("SYS   {host}  ·  Up 4h 12m"))
-                        .size(11.5)
-                        .color(text_col),
-                );
-            }
-            _ => {}
-        }
+            });
     }
 
     fn draw_content_tab(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
         let mut immediate = false;
         let mut debounced = false;
 
-        if let Some(cfg) = self.state.widgets.get(&self.selected_id) {
-            Self::draw_live_preview(ui, cfg, &self.telemetry);
-        }
+        self.draw_live_preview(ui);
 
         ui.add_space(14.0);
 
@@ -1871,6 +1790,13 @@ impl StudioApp {
                         }
                     }
                 });
+                ui.label(
+                    RichText::new(
+                        "Anti-cheat-safe Windows ETW capture (requires elevated tray or Performance Log Users group).",
+                    )
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+                );
             }
             "sparkline" => {
                 let mut metric = get_str(map, "metric", "cpu");
@@ -1981,6 +1907,8 @@ impl StudioApp {
     fn draw_style_tab(&mut self, ui: &mut egui::Ui) -> (bool, bool) {
         let mut imm = false;
         let mut deb = false;
+        self.draw_live_preview(ui);
+        ui.add_space(12.0);
         let Some(cfg) = self.state.widgets.get_mut(&self.selected_id) else {
             return (false, false);
         };
@@ -2227,6 +2155,7 @@ impl StudioApp {
                             .clicked()
                         {
                             self.new_modal.layout = val.to_string();
+                            self.new_modal.user_picked_layout = true;
                         }
                     }
                 });
@@ -2245,7 +2174,9 @@ impl StudioApp {
                         .clicked()
                     {
                         self.new_modal.template = *tmpl;
-                        self.new_modal.layout = tmpl.default_layout().to_string();
+                        if !self.new_modal.user_picked_layout {
+                            self.new_modal.layout = tmpl.default_layout().to_string();
+                        }
                     }
                 }
 
@@ -2369,6 +2300,162 @@ fn configure_dark_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+fn find_favicon_png() -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(Path::to_path_buf);
+        for _ in 0..7 {
+            if let Some(d) = cur {
+                dirs.push(d.clone());
+                cur = d.parent().map(Path::to_path_buf);
+            } else {
+                break;
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd);
+    }
+    for base in dirs {
+        for rel in ["frontend/dist/favicon.png", "frontend/public/favicon.png"] {
+            let p = base.join(rel);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn decode_png_rgba(path: &Path) -> Option<egui::IconData> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let (w, h) = (info.width, info.height);
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for px in raw.chunks_exact(3) {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            out
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for px in raw.chunks_exact(2) {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            out
+        }
+        png::ColorType::Grayscale => {
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for &g in raw {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        _ => return None,
+    };
+
+    // Downscale large icons (e.g. 512x512) cleanly to 64x64 for crisp taskbar display.
+    if w > 64 || h > 64 {
+        let tw = 64u32;
+        let th = 64u32;
+        let mut small = vec![0u8; (tw * th * 4) as usize];
+        for ty in 0..th {
+            let y0 = (ty * h) / th;
+            let y1 = (((ty + 1) * h) / th).max(y0 + 1).min(h);
+            for tx in 0..tw {
+                let x0 = (tx * w) / tw;
+                let x1 = (((tx + 1) * w) / tw).max(x0 + 1).min(w);
+                let mut acc = [0u32; 4];
+                let mut cnt = 0u32;
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let idx = ((sy * w + sx) * 4) as usize;
+                        acc[0] += rgba[idx] as u32;
+                        acc[1] += rgba[idx + 1] as u32;
+                        acc[2] += rgba[idx + 2] as u32;
+                        acc[3] += rgba[idx + 3] as u32;
+                        cnt += 1;
+                    }
+                }
+                let dst = ((ty * tw + tx) * 4) as usize;
+                let denom = cnt.max(1);
+                small[dst] = (acc[0] / denom) as u8;
+                small[dst + 1] = (acc[1] / denom) as u8;
+                small[dst + 2] = (acc[2] / denom) as u8;
+                small[dst + 3] = (acc[3] / denom) as u8;
+            }
+        }
+        return Some(egui::IconData {
+            rgba: small,
+            width: tw,
+            height: th,
+        });
+    }
+
+    Some(egui::IconData {
+        rgba,
+        width: w,
+        height: h,
+    })
+}
+
+fn fallback_dashboard_icon() -> egui::IconData {
+    let size = 64usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let dx = (x as f32) - 31.5;
+            let dy = (y as f32) - 31.5;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = (y * size + x) * 4;
+            if dist <= 30.0 {
+                // Dark slate circle with cyan ring & activity bars.
+                let col = if dist >= 25.5 {
+                    [56, 189, 248, 255]
+                } else if (x >= 16 && x <= 22 && y >= 32 && y <= 46)
+                    || (x >= 28 && x <= 35 && y >= 20 && y <= 46)
+                    || (x >= 41 && x <= 47 && y >= 26 && y <= 46)
+                {
+                    if x >= 41 {
+                        [52, 211, 153, 255]
+                    } else {
+                        [56, 189, 248, 255]
+                    }
+                } else {
+                    [15, 23, 42, 255]
+                };
+                rgba[idx..idx + 4].copy_from_slice(&col);
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: size as u32,
+        height: size as u32,
+    }
+}
+
+pub fn load_app_icon() -> egui::IconData {
+    if let Some(path) = find_favicon_png() {
+        if let Some(icon) = decode_png_rgba(&path) {
+            return icon;
+        }
+    }
+    fallback_dashboard_icon()
+}
+
 pub fn run_studio(focus_widget_id: String) {
     let inbox: Arc<Mutex<VecDeque<InboundMessage>>> = Arc::new(Mutex::new(VecDeque::new()));
     let ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
@@ -2414,9 +2501,11 @@ pub fn run_studio(focus_widget_id: String) {
         version: env!("CARGO_PKG_VERSION"),
     });
 
+    let app_icon = Arc::new(load_app_icon());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Resource Dashboard — Widget Studio")
+            .with_icon(app_icon)
             .with_inner_size([1080.0, 720.0])
             .with_min_inner_size([860.0, 560.0]),
         centered: true,
@@ -2459,5 +2548,16 @@ mod tests {
                 assert!(b.get("type").and_then(|v| v.as_str()).is_some());
             }
         }
+    }
+
+    #[test]
+    fn studio_loads_valid_app_icon() {
+        let icon = load_app_icon();
+        assert!(icon.width >= 16 && icon.height >= 16);
+        assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
+        assert!(
+            icon.rgba.chunks_exact(4).any(|px| px[3] > 0),
+            "app icon must have visible non-transparent pixels"
+        );
     }
 }

@@ -6,7 +6,7 @@
 //! (0% overhead) when hidden.
 
 use crate::protocol::FpsTelemetry;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -55,7 +55,7 @@ impl PresentSource {
     }
 }
 
-/// Pure sliding-window FPS, frametime (ms), and 1% Low calculator.
+/// Pure sliding-window FPS, frametime (ms), and 1% Low calculator for one PID.
 #[derive(Debug, Default)]
 pub struct FpsCalculator {
     pid: u32,
@@ -109,6 +109,15 @@ impl FpsCalculator {
         }
         self.stamps.push_back(ts_sec);
         self.prune(ts_sec);
+    }
+
+    fn last_timestamp(&self) -> Option<f64> {
+        self.stamps.back().copied()
+    }
+
+    fn recent_frame_count(&self, now_sec: f64) -> usize {
+        let cutoff = now_sec - 1.0;
+        self.deltas_ms.iter().filter(|(ts, _)| *ts >= cutoff).count()
     }
 
     fn prune(&mut self, now_sec: f64) {
@@ -205,8 +214,103 @@ impl FpsCalculator {
     }
 }
 
+/// Multi-PID tracker that prefers the foreground window's PID, and cleanly falls
+/// back to the most active DXGI/D3D9 GPU-process presenter when the foreground
+/// window delegates rendering to a child process (Chromium, Electron, UWP).
+#[derive(Debug, Default)]
+pub struct MultiPidFpsTracker {
+    by_pid: HashMap<u32, FpsCalculator>,
+}
+
+impl MultiPidFpsTracker {
+    pub fn record_present(&mut self, pid: u32, source: PresentSource, ts_sec: f64) {
+        if pid == 0 || !ts_sec.is_finite() {
+            return;
+        }
+        // Keep map bounded if many short-lived processes emit presents.
+        if self.by_pid.len() > 48 && !self.by_pid.contains_key(&pid) {
+            self.prune_stale(ts_sec);
+        }
+        self.by_pid
+            .entry(pid)
+            .or_default()
+            .record_present(pid, source, ts_sec);
+    }
+
+    fn prune_stale(&mut self, now_sec: f64) {
+        self.by_pid
+            .retain(|_, calc| calc.last_timestamp().map(|t| (now_sec - t) <= 4.0).unwrap_or(false));
+    }
+
+    pub fn snapshot_for_foreground(
+        &mut self,
+        fg_pid: u32,
+        now_sec: f64,
+        active: bool,
+        needs_admin: bool,
+    ) -> FpsTelemetry {
+        self.prune_stale(now_sec);
+
+        if needs_admin || !active {
+            return FpsTelemetry {
+                fps: None,
+                frametime_ms: None,
+                low_1pct: None,
+                pid: fg_pid,
+                needs_admin,
+                active,
+            };
+        }
+
+        // 1. Primary: foreground window's own PID (direct DX11/DX12/Vulkan/D3D9 games & apps).
+        if fg_pid != 0 {
+            if let Some(calc) = self.by_pid.get_mut(&fg_pid) {
+                let snap = calc.snapshot(now_sec, active, needs_admin);
+                if snap.fps.is_some() {
+                    return snap;
+                }
+            }
+        }
+
+        // 2. Fallback: active user-mode DXGI/D3D9 presenter (e.g. Chrome/Electron GPU process or UWP).
+        let mut best_pid: Option<u32> = None;
+        let mut best_score: (u8, usize) = (0, 0);
+        for (&pid, calc) in &self.by_pid {
+            let Some(last) = calc.last_timestamp() else {
+                continue;
+            };
+            if (now_sec - last) > 1.5 {
+                continue;
+            }
+            let prio = calc.preferred_source.map(|s| s.priority()).unwrap_or(0);
+            // Only fall back to explicit DXGI/D3D9 user-mode presenters so desktop DWM noise is ignored.
+            if prio < PresentSource::D3d9.priority() {
+                continue;
+            }
+            let frames = calc.recent_frame_count(now_sec);
+            if frames > 0 && (prio, frames) > best_score {
+                best_score = (prio, frames);
+                best_pid = Some(pid);
+            }
+        }
+
+        if let Some(pid) = best_pid {
+            if let Some(calc) = self.by_pid.get_mut(&pid) {
+                return calc.snapshot(now_sec, active, needs_admin);
+            }
+        }
+
+        FpsTelemetry {
+            pid: fg_pid,
+            active,
+            needs_admin: false,
+            ..Default::default()
+        }
+    }
+}
+
 struct SharedEtw {
-    calc: Mutex<FpsCalculator>,
+    tracker: Mutex<MultiPidFpsTracker>,
     target_pid: AtomicU32,
     self_pid: u32,
     qpc_freq: f64,
@@ -233,7 +337,7 @@ fn qpc_frequency() -> f64 {
 fn get_shared() -> Arc<SharedEtw> {
     Arc::clone(SHARED_ETW.get_or_init(|| {
         Arc::new(SharedEtw {
-            calc: Mutex::new(FpsCalculator::default()),
+            tracker: Mutex::new(MultiPidFpsTracker::default()),
             target_pid: AtomicU32::new(0),
             self_pid: std::process::id(),
             qpc_freq: qpc_frequency(),
@@ -269,14 +373,9 @@ unsafe extern "system" fn etw_event_callback(record: *mut EVENT_RECORD) {
         return;
     }
 
-    let target = shared.target_pid.load(Ordering::Relaxed);
-    if target != 0 && pid != target {
-        return;
-    }
-
     let ts_sec = (rec.EventHeader.TimeStamp as f64) / shared.qpc_freq;
-    if let Ok(mut calc) = shared.calc.lock() {
-        calc.record_present(pid, source, ts_sec);
+    if let Ok(mut tracker) = shared.tracker.lock() {
+        tracker.record_present(pid, source, ts_sec);
     }
 }
 
@@ -358,7 +457,7 @@ impl FpsMonitor {
                 return;
             }
 
-            let _ = EnableTraceEx2(
+            let dxgi_err = EnableTraceEx2(
                 session_handle,
                 &GUID_DXGI,
                 EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
@@ -368,6 +467,9 @@ impl FpsMonitor {
                 0,
                 None,
             );
+            if dxgi_err != ERROR_SUCCESS {
+                eprintln!("ETW EnableTraceEx2(DXGI) returned: {:?}", dxgi_err);
+            }
             let _ = EnableTraceEx2(
                 session_handle,
                 &GUID_D3D9,
@@ -378,6 +480,7 @@ impl FpsMonitor {
                 0,
                 None,
             );
+            // DxgKrnl requires elevation; Performance Log Users still receive DXGI + D3D9 cleanly.
             let _ = EnableTraceEx2(
                 session_handle,
                 &GUID_DXGKRNL,
@@ -452,19 +555,15 @@ impl FpsMonitor {
                 let mut pid: u32 = 0;
                 GetWindowThreadProcessId(fg, Some(&mut pid));
                 if pid != 0 && pid != shared.self_pid {
-                    let prev = shared.target_pid.swap(pid, Ordering::Relaxed);
-                    if prev != pid {
-                        if let Ok(mut calc) = shared.calc.lock() {
-                            calc.reset_for_pid(pid);
-                        }
-                    }
+                    shared.target_pid.store(pid, Ordering::Relaxed);
                 }
             }
         }
 
+        let fg_pid = shared.target_pid.load(Ordering::Relaxed);
         let now = qpc_now_sec(shared.qpc_freq);
-        let snap = if let Ok(mut calc) = shared.calc.lock() {
-            calc.snapshot(now, self.is_running(), self.needs_admin)
+        let snap = if let Ok(mut tracker) = shared.tracker.lock() {
+            tracker.snapshot_for_foreground(fg_pid, now, self.is_running(), self.needs_admin)
         } else {
             FpsTelemetry {
                 needs_admin: self.needs_admin,
@@ -518,5 +617,20 @@ mod tests {
         let no_admin = calc.snapshot(1.02, false, true);
         assert!(no_admin.needs_admin);
         assert!(no_admin.fps.is_none());
+    }
+
+    #[test]
+    fn multi_pid_tracker_falls_back_to_gpu_child_process() {
+        let mut tracker = MultiPidFpsTracker::default();
+        let mut t = 5.0;
+        // Foreground window is PID 1000 (e.g. Chrome UI), GPU presenter is PID 1001.
+        for _ in 0..60 {
+            tracker.record_present(1001, PresentSource::Dxgi, t);
+            t += 1.0 / 60.0;
+        }
+        let snap = tracker.snapshot_for_foreground(1000, t, true, false);
+        let fps = snap.fps.expect("should fall back to active DXGI GPU presenter");
+        assert!((55.0..=65.0).contains(&fps), "unexpected fps={fps}");
+        assert_eq!(snap.pid, 1001);
     }
 }

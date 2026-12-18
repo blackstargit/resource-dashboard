@@ -187,6 +187,84 @@ impl D2DRenderer {
         }
     }
 
+    /// Render a widget offscreen via the exact same Direct2D/DirectWrite pipeline
+    /// and return premultiplied RGBA8 pixels (`width * height * 4` bytes) for
+    /// 1:1 WYSIWYG previews and automated pixel-level verification tests.
+    pub fn render_to_rgba<F>(&self, width: i32, height: i32, draw_fn: F) -> Result<Vec<u8>>
+    where
+        F: FnOnce(&D2DRenderer, f32, f32) -> Result<()>,
+    {
+        let w = width.max(1);
+        let h = height.max(1);
+        let pixel_count = (w as usize) * (h as usize);
+
+        unsafe {
+            let mem_dc: HDC = CreateCompatibleDC(HDC::default());
+            if mem_dc.is_invalid() {
+                return Ok(vec![0u8; pixel_count * 4]);
+            }
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hbmp: HBITMAP = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let old_obj = SelectObject(mem_dc, hbmp);
+
+            let rc = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+
+            let draw_result = (|| -> Result<()> {
+                self.target.BindDC(mem_dc, &rc)?;
+                self.target.BeginDraw();
+                self.target.Clear(Some(&D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }));
+                let inner_res = draw_fn(self, w as f32, h as f32);
+                let end_res = self.target.EndDraw(None, None);
+                inner_res?;
+                end_res?;
+                Ok(())
+            })();
+
+            let mut rgba = vec![0u8; pixel_count * 4];
+            if draw_result.is_ok() && !bits.is_null() {
+                let src = std::slice::from_raw_parts(bits as *const u8, pixel_count * 4);
+                for (dst_px, src_px) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    // Direct2D DIB is premultiplied BGRA; swap B <-> R to premultiplied RGBA.
+                    dst_px[0] = src_px[2];
+                    dst_px[1] = src_px[1];
+                    dst_px[2] = src_px[0];
+                    dst_px[3] = src_px[3];
+                }
+            }
+
+            SelectObject(mem_dc, old_obj);
+            let _ = DeleteObject(hbmp);
+            let _ = DeleteDC(mem_dc);
+
+            draw_result?;
+            Ok(rgba)
+        }
+    }
+
     pub fn draw_background(
         &self,
         width: f32,

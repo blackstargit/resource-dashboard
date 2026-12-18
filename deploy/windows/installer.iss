@@ -79,7 +79,8 @@ Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Parameters: "--open"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Parameters: "--open"; WorkingDir: "{app}"; Description: "Launch {#AppName} now"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{sys}\schtasks.exe"; Parameters: "/Run /TN ""{#TaskName}"""; Description: "Launch {#AppName} now (enables FPS monitor)"; Flags: nowait postinstall skipifsilent runhidden; Tasks: autostart
+Filename: "{app}\{#AppExeName}"; Parameters: "--open"; WorkingDir: "{app}"; Description: "Launch {#AppName} now"; Flags: nowait postinstall skipifsilent runasoriginaluser; Tasks: not autostart
 
 [Code]
 const
@@ -474,6 +475,23 @@ begin
   end;
 end;
 
+procedure GrantPerformanceLogUsersAccess();
+var
+  UserName, PsCmd: String;
+  ResultCode: Integer;
+begin
+  { Allow unelevated ETW FPS monitoring by adding the installing user to the
+    built-in Windows Performance Log Users group (SID S-1-5-32-559, locale-safe). }
+  UserName := ExpandConstant('{username}');
+  StringChangeEx(UserName, '''', '''''', True);
+  PsCmd :=
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
+    '$sid = New-Object System.Security.Principal.SecurityIdentifier(''S-1-5-32-559''); ' +
+    '$grp = $sid.Translate([System.Security.Principal.NTAccount]).Value.Split(''\'')[-1]; ' +
+    'Add-LocalGroupMember -Group $grp -Member ''' + UserName + ''' -ErrorAction SilentlyContinue"';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ExePath: String;
@@ -482,6 +500,7 @@ begin
   if CurStep = ssPostInstall then
   begin
     RunSeedAfterInstall();
+    GrantPerformanceLogUsersAccess();
 
     if WizardIsTaskSelected('autostart') then
       RegisterStartupTask(ExpandConstant('{app}'))
@@ -491,8 +510,15 @@ begin
     { On silent upgrades, relaunch the tray app automatically in the background }
     if WizardSilent() then
     begin
-      ExePath := ExpandConstant('{app}\{#AppExeName}');
-      ExecAsOriginalUser(ExePath, '', ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, ResultCode);
+      if WizardIsTaskSelected('autostart') then
+      begin
+        Exec(ExpandConstant('{sys}\schtasks.exe'), '/Run /TN "{#TaskName}"', '', SW_HIDE, ewNoWait, ResultCode);
+      end
+      else
+      begin
+        ExePath := ExpandConstant('{app}\{#AppExeName}');
+        ExecAsOriginalUser(ExePath, '', ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, ResultCode);
+      end;
     end;
   end;
 end;

@@ -316,69 +316,33 @@ pub fn show_widget_context_menu(hwnd: HWND, cfg: &WidgetConfig) -> i32 {
             let _ = AppendMenuW(menu, MF_POPUP, size_menu.0 as usize, w!("Size"));
         }
 
-        // Layout submenu
-        if cfg.kind == "custom" {
-            if let Ok(layout_menu) = CreatePopupMenu() {
-                let _ = AppendMenuW(layout_menu, MF_STRING | if cfg.layout == "horizontal" || cfg.layout == "compact" { MF_CHECKED } else { Default::default() }, CMD_LAYOUT_HORIZ as usize, w!("Horizontal"));
-                let _ = AppendMenuW(layout_menu, MF_STRING | if cfg.layout == "vertical" || cfg.layout == "card" || cfg.layout == "stacked" { MF_CHECKED } else { Default::default() }, CMD_LAYOUT_VERTICAL as usize, w!("Vertical"));
-                let _ = AppendMenuW(layout_menu, MF_STRING | if cfg.layout == "expanded" { MF_CHECKED } else { Default::default() }, CMD_LAYOUT_EXPANDED as usize, w!("Expanded Panel"));
-                let _ = AppendMenuW(menu, MF_POPUP, layout_menu.0 as usize, w!("Orientation"));
-            }
-        } else if matches!(cfg.kind.as_str(), "net_speed" | "cpu_ram_pill" | "gpu_pill" | "fps_badge") {
-            if let Ok(layout_menu) = CreatePopupMenu() {
-                let _ = AppendMenuW(
-                    layout_menu,
-                    MF_STRING | if cfg.layout != "stacked" { MF_CHECKED } else { Default::default() },
-                    CMD_LAYOUT_HORIZ as usize,
-                    w!("Horizontal Pill"),
-                );
-                let _ = AppendMenuW(
-                    layout_menu,
-                    MF_STRING | if cfg.layout == "stacked" { MF_CHECKED } else { Default::default() },
-                    CMD_LAYOUT_STACKED as usize,
-                    w!("Stacked (2-Line)"),
-                );
-                let _ = AppendMenuW(menu, MF_POPUP, layout_menu.0 as usize, w!("Layout"));
-            }
-        } else if cfg.kind == "cpu_cores" {
-            if let Ok(layout_menu) = CreatePopupMenu() {
-                let _ = AppendMenuW(
-                    layout_menu,
-                    MF_STRING | if cfg.layout != "stacked" { MF_CHECKED } else { Default::default() },
-                    CMD_LAYOUT_HORIZ as usize,
-                    w!("Equalizer Bars"),
-                );
-                let _ = AppendMenuW(
-                    layout_menu,
-                    MF_STRING | if cfg.layout == "stacked" { MF_CHECKED } else { Default::default() },
-                    CMD_LAYOUT_STACKED as usize,
-                    w!("Core Grid"),
-                );
-                let _ = AppendMenuW(menu, MF_POPUP, layout_menu.0 as usize, w!("Layout"));
-            }
-        } else if cfg.kind == "system_hud" {
-            if let Ok(layout_menu) = CreatePopupMenu() {
-                let _ = AppendMenuW(
-                    layout_menu,
-                    MF_STRING | if cfg.layout == "compact" { MF_CHECKED } else { Default::default() },
-                    CMD_LAYOUT_COMPACT as usize,
-                    w!("Compact Strip"),
-                );
-                let _ = AppendMenuW(
-                    layout_menu,
-                    MF_STRING | if cfg.layout == "card" || (cfg.layout != "compact" && cfg.layout != "expanded") { MF_CHECKED } else { Default::default() },
-                    CMD_LAYOUT_CARD as usize,
-                    w!("Vertical Card"),
-                );
-                let _ = AppendMenuW(
-                    layout_menu,
-                    MF_STRING | if cfg.layout == "expanded" { MF_CHECKED } else { Default::default() },
-                    CMD_LAYOUT_EXPANDED as usize,
-                    w!("Expanded Panel"),
-                );
-                let _ = AppendMenuW(menu, MF_POPUP, layout_menu.0 as usize, w!("Layout"));
-            }
-        } else if matches!(cfg.kind.as_str(), "history_summary" | "top_apps_history") {
+        // Orientation submenu (unified across all widgets)
+        if let Ok(layout_menu) = CreatePopupMenu() {
+            let is_h = cfg.layout == "horizontal" || cfg.layout == "compact";
+            let is_e = cfg.layout == "expanded";
+            let is_v = !is_h && !is_e;
+            let _ = AppendMenuW(
+                layout_menu,
+                MF_STRING | if is_h { MF_CHECKED } else { Default::default() },
+                CMD_LAYOUT_HORIZ as usize,
+                w!("Horizontal"),
+            );
+            let _ = AppendMenuW(
+                layout_menu,
+                MF_STRING | if is_v { MF_CHECKED } else { Default::default() },
+                CMD_LAYOUT_VERTICAL as usize,
+                w!("Vertical"),
+            );
+            let _ = AppendMenuW(
+                layout_menu,
+                MF_STRING | if is_e { MF_CHECKED } else { Default::default() },
+                CMD_LAYOUT_EXPANDED as usize,
+                w!("Expanded Panel"),
+            );
+            let _ = AppendMenuW(menu, MF_POPUP, layout_menu.0 as usize, w!("Orientation"));
+        }
+
+        if matches!(cfg.kind.as_str(), "history_summary" | "top_apps_history") {
             let cur_range = cfg.opt_str("range", "24h");
             if let Ok(range_menu) = CreatePopupMenu() {
                 let _ = AppendMenuW(range_menu, MF_STRING | if cur_range == "1h" { MF_CHECKED } else { Default::default() }, CMD_RANGE_1H as usize, w!("Last 1 Hour"));

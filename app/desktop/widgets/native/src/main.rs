@@ -78,24 +78,22 @@ impl AppState {
         self.reconcile_fps_monitor();
     }
 
+    fn widget_has_fps(cfg: &protocol::WidgetConfig) -> bool {
+        if cfg.kind == "fps_badge"
+            || (cfg.kind == "system_hud" && cfg.opt_bool("show_fps", false))
+        {
+            return true;
+        }
+        cfg.blocks
+            .iter()
+            .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("fps"))
+    }
+
     fn needs_fps(&self) -> bool {
-        self.state.widgets.values().any(|cfg| {
-            if !cfg.visible {
-                return false;
-            }
-            if cfg.kind == "fps_badge"
-                || (cfg.kind == "system_hud" && cfg.opt_bool("show_fps", false))
-            {
-                return true;
-            }
-            if cfg.kind == "custom" {
-                return cfg
-                    .blocks
-                    .iter()
-                    .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("fps"));
-            }
-            false
-        })
+        self.state
+            .widgets
+            .values()
+            .any(|cfg| cfg.visible && Self::widget_has_fps(cfg))
     }
 
     fn reconcile_fps_monitor(&mut self) {
@@ -130,16 +128,7 @@ impl AppState {
             .state
             .widgets
             .iter()
-            .filter(|(_, cfg)| {
-                cfg.visible
-                    && (cfg.kind == "fps_badge"
-                        || (cfg.kind == "system_hud" && cfg.opt_bool("show_fps", false))
-                        || (cfg.kind == "custom"
-                            && cfg
-                                .blocks
-                                .iter()
-                                .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("fps"))))
-            })
+            .filter(|(_, cfg)| cfg.visible && Self::widget_has_fps(cfg))
             .map(|(id, _)| id.clone())
             .collect();
         for wid in ids {
@@ -547,11 +536,12 @@ fn apply_context_menu_cmd(wid: &str, cmd: i32) {
                     window::CMD_SIZE_SMALL => cfg.size = "small".to_string(),
                     window::CMD_SIZE_MEDIUM => cfg.size = "medium".to_string(),
                     window::CMD_SIZE_LARGE => cfg.size = "large".to_string(),
-                    window::CMD_LAYOUT_HORIZ => cfg.layout = "horizontal".to_string(),
-                    window::CMD_LAYOUT_VERTICAL => cfg.layout = "vertical".to_string(),
-                    window::CMD_LAYOUT_STACKED => cfg.layout = "stacked".to_string(),
-                    window::CMD_LAYOUT_COMPACT => cfg.layout = "compact".to_string(),
-                    window::CMD_LAYOUT_CARD => cfg.layout = "card".to_string(),
+                    window::CMD_LAYOUT_HORIZ | window::CMD_LAYOUT_COMPACT => {
+                        cfg.layout = "horizontal".to_string()
+                    }
+                    window::CMD_LAYOUT_VERTICAL
+                    | window::CMD_LAYOUT_STACKED
+                    | window::CMD_LAYOUT_CARD => cfg.layout = "vertical".to_string(),
                     window::CMD_LAYOUT_EXPANDED => cfg.layout = "expanded".to_string(),
                     window::CMD_RANGE_1H => cfg.set_opt("range", serde_json::json!("1h")),
                     window::CMD_RANGE_24H => cfg.set_opt("range", serde_json::json!("24h")),

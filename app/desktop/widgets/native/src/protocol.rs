@@ -10,7 +10,7 @@ pub struct WidgetsState {
 }
 
 fn default_version() -> u32 {
-    1
+    2
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -446,7 +446,6 @@ pub enum OutboundMessage<'a> {
     StateChanged {
         state: &'a WidgetsState,
     },
-    SettingsClosed,
     Action {
         action: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]

@@ -258,13 +258,14 @@ def test_sse_exits_promptly_on_shutdown():
 def test_win_tray_controller_and_icon():
     if os.name != "nt":
         return
-    from app import win_tray
+    from app.desktop import server as desktop_server
+    from app.desktop import tray as desktop_tray
 
-    assert win_tray.dashboard_url("0.0.0.0", 8202) == "http://127.0.0.1:8202"
-    assert win_tray.dashboard_url("192.168.1.5", 9000) == "http://192.168.1.5:9000"
+    assert desktop_server.dashboard_url("0.0.0.0", 8202) == "http://127.0.0.1:8202"
+    assert desktop_server.dashboard_url("192.168.1.5", 9000) == "http://192.168.1.5:9000"
 
-    user32, _, _ = win_tray._setup_win32_types()
-    hicon, owns = win_tray.load_tray_icon(user32)
+    user32, _, _ = desktop_tray._setup_win32_types()
+    hicon, owns = desktop_tray.load_tray_icon(user32)
     assert hicon, "Expected valid HICON"
     if owns:
         user32.DestroyIcon(hicon)
@@ -274,7 +275,7 @@ def test_win_tray_controller_and_icon():
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
 
-    ctrl = win_tray.ServerController(host="127.0.0.1", port=port)
+    ctrl = desktop_server.ServerController(host="127.0.0.1", port=port)
     ctrl.start()
     try:
         deadline = time.time() + 8.0

@@ -2342,7 +2342,6 @@ impl eframe::App for StudioApp {
         if self.dirty_since.is_some() {
             self.emit_now();
         }
-        send_outbound(&OutboundMessage::SettingsClosed);
     }
 }
 

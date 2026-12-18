@@ -2,7 +2,7 @@
 
 A real-time system resource monitoring dashboard, tracking CPU, RAM, Disk, GPU usage, and running processes. The backend (Python/FastAPI) streams live stats over Server-Sent Events and serves the React frontend as static files, so the whole app runs as a single service.
 
-> **Platform support: Linux and Windows.** Each environment uses its own native deployment path: **Linux** runs via Docker Compose (`pid: host` + `/host` bind mount); **Windows Desktop (GUI)** runs natively in the system tray at logon (`tray.py` + `deploy/windows/install-gui.ps1`); and **Windows Server (Headless)** runs natively at boot (`main.py` + `deploy/windows/install-headless.ps1`). Docker Desktop on Windows only monitors its WSL2 Linux VM rather than the Windows host. The old Linux systemd unit is kept for reference in `archive/`.
+> **Platform support: Linux and Windows.** Each environment uses its own native deployment path: **Linux** runs via Docker Compose (`pid: host` + `/host` bind mount); **Windows Desktop (GUI)** runs natively in the system tray at logon (via the compiled Windows installer or `tray.py` + `deploy/windows/install-gui.ps1`); and **Windows Server (Headless)** runs natively at boot (`main.py` + `deploy/windows/install-headless.ps1`). Docker Desktop on Windows only monitors its WSL2 Linux VM rather than the Windows host. The old Linux systemd unit is kept for reference in `archive/`.
 
 ![Dashboard screenshot](./docs/screenshot.png)
 
@@ -15,6 +15,7 @@ A real-time system resource monitoring dashboard, tracking CPU, RAM, Disk, GPU u
 - **System info** — uptime, boot time, and battery status (on laptops).
 - **Self-monitoring** — the dashboard reports its own CPU/memory/thread usage, so you can see the observer's own footprint.
 - **Capability-aware** — the health endpoint reports which collectors (CPU/RAM/disk/GPU) are actually available on the host, and the UI degrades gracefully (e.g. "unavailable" GPU panels) when they aren't.
+- **Windows tray & native desktop widgets** — optional system-tray host with Direct2D/DirectWrite desktop overlays, ETW FPS monitoring, and an on-demand Widget Studio & Maker (see [RUN.md](./RUN.md#deployment-windows--native)).
 
 > **Security note:** the dashboard requires a login, and the process-kill endpoint (`DELETE /api/v1/resources/processes/{pid}`) is additionally disabled unless you set `ALLOW_PROCESS_KILL=true`. If you serve this over plain HTTP, read [Serving over plain HTTP](#serving-over-plain-http) first.
 
@@ -60,12 +61,13 @@ The container monitors the **host** machine, not itself: it shares the host's PI
 
 ## Quick Start (Windows — Native)
 
-Windows uses two separate native Task Scheduler paths (never Docker Desktop, which only monitors the WSL2 VM):
+Windows uses standalone native deployment paths (never Docker Desktop, which only monitors the WSL2 VM):
 
-- **GUI PC (system tray at logon):** `.\deploy\windows\install-gui.ps1 -Elevated -StartNow`
+- **Compiled Windows Installer (`.exe`, recommended for PCs):** build via `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./deploy/windows/build-installer.ps1` and run `dist/ResourceDashboard-Setup-<version>.exe`
+- **GUI PC from source (system tray at logon):** `.\deploy\windows\install-gui.ps1 -Elevated -StartNow`
 - **Headless server (background at boot):** `.\deploy\windows\install-headless.ps1 -StartNow`
 
-See [RUN.md](./RUN.md) for prerequisites, frontend build steps, firewall/tunnel options, and future deployment ideas (such as pairing a headless backend with a companion tray monitor or packaged executable).
+See [RUN.md](./RUN.md) for prerequisites, installer upgrade behavior, frontend build steps, and firewall/tunnel options.
 
 ## Project Structure
 
@@ -73,8 +75,7 @@ See [RUN.md](./RUN.md) for prerequisites, frontend build steps, firewall/tunnel 
 .
 ├── app/
 │   ├── app.py              # FastAPI factory: feature composition, auth middleware, routers, SPA mount, shutdown event
-│   ├── desktop/            # Windows GUI host: server.py, tray.py, widgets/base.py
-│   ├── win_tray.py         # Compatibility shim re-exporting app.desktop.{server,tray}
+│   ├── desktop/            # Windows GUI host: server.py, tray.py, startup.py, setup_cli.py, widgets/{base,store,host}.py, widgets/native/ (Rust rd-widgets.exe)
 │   ├── collectors/         # registry, cpu, ram, disk, gpu (+ _win_gpu DXGI/PDH), network, processes, system
 │   ├── core/               # config (env, profiles), auth (HMAC signing + middleware), telemetry (hub), db (SQLite), logging
 │   ├── history/            # projects (pid → group, rules), store (nodes, hist_* tables, rules), sampler (thread)
@@ -83,7 +84,7 @@ See [RUN.md](./RUN.md) for prerequisites, frontend build steps, firewall/tunnel 
 ├── frontend/               # React dashboard (git submodule)
 ├── docs/                   # overview, screenshot
 ├── RUN.md                  # deployment (Linux Docker, Windows GUI, Windows Headless) + local dev
-├── deploy/                 # cloudflared.yml, windows/install-{gui,headless}.ps1
+├── deploy/                 # cloudflared.yml, windows/{build-installer.ps1,installer.iss,make_icon.py,install-{gui,headless}.ps1}
 ├── archive/                # superseded deployment files (systemd)
 ├── main.py                 # server entry point
 ├── tray.py                 # Windows GUI system tray entry point

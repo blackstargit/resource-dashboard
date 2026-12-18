@@ -6,4 +6,4 @@ __pycache__
 data/
 build/
 dist/
-desktop-widgets/target/
+app/desktop/widgets/native/target/

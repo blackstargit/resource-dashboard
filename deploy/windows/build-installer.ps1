@@ -7,14 +7,14 @@
       1. Builds the React frontend (frontend/dist) via pnpm (unless -SkipFrontend).
       2. Generates build/windows/app.ico from frontend/dist/favicon.png.
       3. Compiles tray.py + app/ into native x64 code via Nuitka (--standalone).
-      4. Compiles desktop-widgets/ into native Direct2D rd-widgets.exe via Cargo (unless -SkipWidgets).
+      4. Compiles app/desktop/widgets/native/ into native Direct2D rd-widgets.exe via Cargo (unless -SkipWidgets).
       5. Packages the compiled bundle into dist/ResourceDashboard-Setup-<version>.exe
          via Inno Setup 6 (unless -SkipInstaller).
 
     One-time build PC prerequisites:
-      - uv (Python 3.12+), Node 22+ & pnpm
+      - uv (Python 3.12+), Node 22+ & pnpm, and Rust (cargo) for rd-widgets.exe
       - Inno Setup 6: winget install JRSoftware.InnoSetup
-      - C compiler: Nuitka auto-downloads portable MinGW64 on first run.
+      - C compiler: Nuitka uses MSVC if installed or auto-downloads portable MinGW64.
 
 .EXAMPLE
     .\deploy\windows\build-installer.ps1
@@ -122,7 +122,7 @@ if (-not $SkipFrontend) {
     if (-not (Test-Path (Join-Path $FrontendDir "package.json"))) {
         throw "Frontend submodule is not checked out at '$FrontendDir'. Run: git submodule update --init --recursive"
     }
-    Write-Host "==> Stage 1/4: Building React frontend..."
+    Write-Host "==> Stage 1/5: Building React frontend..."
     Push-Location $FrontendDir
     try {
         & pnpm install --frozen-lockfile
@@ -140,7 +140,7 @@ if (-not (Test-Path $DistIndex)) {
 }
 
 # ── 2. Icon & VERSION metadata ───────────────────────────────────────────────
-Write-Host "==> Stage 2/4: Generating app icon and VERSION file..."
+Write-Host "==> Stage 2/5: Generating app icon and VERSION file..."
 $FaviconPng = Join-Path $FrontendDist "favicon.png"
 if (-not (Test-Path $FaviconPng)) {
     $FaviconPng = Join-Path $FrontendDir "public\favicon.png"
@@ -159,7 +159,7 @@ try {
     Assert-LastExitCode "make_icon.py"
 
     # ── 3. Native compilation via Nuitka ─────────────────────────────────────
-    Write-Host "==> Stage 3/4: Compiling ResourceDashboard.exe with Nuitka (--standalone)..."
+    Write-Host "==> Stage 3/5: Compiling ResourceDashboard.exe with Nuitka (--standalone)..."
     $NuitkaArgs = @(
         "run", "--group", "build", "python", "-m", "nuitka",
         "--standalone",
@@ -194,12 +194,12 @@ if (-not (Test-Path $CompiledExe)) {
 Write-Host "    Compiled bundle ready: $CompiledDistDir"
 
 # ── 4. Native Rust Desktop Widgets (rd-widgets.exe) ──────────────────────────
-$WidgetsManifest = Join-Path $RepoRoot "desktop-widgets\Cargo.toml"
+$WidgetsManifest = Join-Path $RepoRoot "app\desktop\widgets\native\Cargo.toml"
 if (-not $SkipWidgets -and (Test-Path $WidgetsManifest)) {
     Write-Host "==> Stage 4/5: Compiling native Direct2D widgets (rd-widgets.exe) with Cargo..."
     & cargo build --release --manifest-path $WidgetsManifest
     Assert-LastExitCode "Cargo build (rd-widgets)"
-    $BuiltWidgetsExe = Join-Path $RepoRoot "desktop-widgets\target\release\rd-widgets.exe"
+    $BuiltWidgetsExe = Join-Path $RepoRoot "app\desktop\widgets\native\target\release\rd-widgets.exe"
     if (-not (Test-Path $BuiltWidgetsExe)) {
         throw "Expected compiled widgets binary not found at '$BuiltWidgetsExe'."
     }

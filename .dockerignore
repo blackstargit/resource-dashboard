@@ -8,3 +8,6 @@ frontend/dist
 node_modules
 .env
 data
+build
+dist
+app/desktop/widgets/native

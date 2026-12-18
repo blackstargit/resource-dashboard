@@ -92,7 +92,7 @@ def create_app(
             "Unified system resource monitoring dashboard. "
             "Streams real-time CPU, RAM, Disk, and GPU statistics."
         ),
-        version="1.1.0",
+        version=config.APP_VERSION,
         lifespan=lifespan,
     )
 

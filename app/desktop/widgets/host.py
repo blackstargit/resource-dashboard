@@ -2,11 +2,13 @@
 app/desktop/widgets/host.py
 ===========================
 Manages the native Rust widget sidecar (`rd-widgets.exe`) and bridges it to
-`TelemetryHub` and `WidgetManager`.
+`TelemetryHub`.
 
 Key properties:
-  - Zero idle overhead: spawns `rd-widgets.exe` and subscribes to `TelemetryHub`
-    only while at least one widget is visible or the Settings window is open.
+  - Zero idle overhead: spawns the overlay `rd-widgets.exe` and subscribes to
+    `TelemetryHub` only while at least one widget is visible; Widget Studio
+    runs in an isolated on-demand process (`rd-widgets.exe --studio`) with
+    0 MB RAM overhead when closed.
   - Zero orphan guarantee: binds the child process to a Windows Job Object with
     `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
   - Topic-scoped telemetry: requests only the collectors needed by currently
@@ -29,9 +31,7 @@ from app.collectors.network import NetworkSampler, list_network_interfaces
 from app.collectors import processes as processes_collector
 from app.core import config
 from app.core.logging import get_logger
-from app.desktop.widgets.base import DesktopWidget
 from app.desktop.widgets.store import (
-    DEFAULT_WIDGETS,
     WidgetConfigStore,
     topics_for_widget,
 )
@@ -51,8 +51,8 @@ def find_widgets_executable(app_dir: Path | None = None) -> Path | None:
     root = app_dir if app_dir is not None else config.APP_DIR
     candidates = [
         root / "rd-widgets.exe",
-        root / "desktop-widgets" / "target" / "release" / "rd-widgets.exe",
-        root / "desktop-widgets" / "target" / "debug" / "rd-widgets.exe",
+        root / "app" / "desktop" / "widgets" / "native" / "target" / "release" / "rd-widgets.exe",
+        root / "app" / "desktop" / "widgets" / "native" / "target" / "debug" / "rd-widgets.exe",
     ]
     for path in candidates:
         if path.is_file():
@@ -147,7 +147,7 @@ def _close_job_handle(job_handle: int | None) -> None:
 
 
 def _allow_set_foreground(pid: int) -> None:
-    """Permit the background `rd-widgets.exe` process to bring its Settings window to the front."""
+    """Permit the background `rd-widgets.exe` process to bring its Widget Studio window to the front."""
     if os.name != "nt" or pid <= 0:
         return
     try:
@@ -199,7 +199,6 @@ class RustWidgetHost:
         self._studio_job_handle: int | None = None
         self._studio_write_lock = threading.Lock()
         self._last_telemetry_payload: dict[str, Any] | None = None
-        self._settings_open: bool = False
         self._stopping: bool = False
         self._restart_attempts: int = 0
         self._last_start_mono: float = 0.0
@@ -213,13 +212,6 @@ class RustWidgetHost:
 
     def is_available(self) -> bool:
         return self.executable_path() is not None
-
-    def make_widgets(self) -> list[DesktopWidget]:
-        """Return `DesktopWidget` proxy instances for every registered widget kind."""
-        return [
-            _HostedWidgetProxy(self, wid, spec["label"])
-            for wid, spec in DEFAULT_WIDGETS.items()
-        ]
 
     # ── Hub lifecycle ─────────────────────────────────────────────────────────
 
@@ -239,7 +231,6 @@ class RustWidgetHost:
             self._unsubscribe_unlocked()
             self._stop_history_thread_unlocked()
             self._hub = None
-            self._settings_open = False
         self._terminate_process()
         self._terminate_studio()
 
@@ -321,7 +312,6 @@ class RustWidgetHost:
 
             self._studio_proc = proc
             self._studio_job_handle = _attach_kill_on_close_job(proc)
-            self._settings_open = True
             _allow_set_foreground(proc.pid)
             logger.info("Started Widget Studio %s --studio (pid=%d)", exe.name, proc.pid)
 
@@ -718,7 +708,6 @@ class RustWidgetHost:
         job = self._studio_job_handle
         self._studio_proc = None
         self._studio_job_handle = None
-        self._settings_open = False
 
         if proc is None:
             _close_job_handle(job)
@@ -909,7 +898,6 @@ class RustWidgetHost:
             self._studio_proc = None
             _close_job_handle(self._studio_job_handle)
             self._studio_job_handle = None
-            self._settings_open = False
             logger.info("Widget Studio closed (0 MB idle).")
 
     def _handle_child_message(self, msg: dict[str, Any], *, from_studio: bool = False) -> None:
@@ -934,9 +922,6 @@ class RustWidgetHost:
                             self._send_config_unlocked(refresh_interfaces=False)
                     else:
                         self._send_studio_config_unlocked(refresh_interfaces=False)
-        elif msg_type == "settings_closed":
-            with self._lock:
-                self._settings_open = False
         elif msg_type == "action":
             action = msg.get("action")
             if action == "open_dashboard" and self._on_open_dashboard is not None:
@@ -961,7 +946,6 @@ class RustWidgetHost:
             self._proc = None
             _close_job_handle(self._job_handle)
             self._job_handle = None
-            self._settings_open = False
 
             if self._stopping:
                 return
@@ -988,27 +972,3 @@ class RustWidgetHost:
         with self._lock:
             if not self._stopping:
                 self._reconcile_unlocked()
-
-
-class _HostedWidgetProxy(DesktopWidget):
-    """Bridges an individual widget entry in `RustWidgetHost` to `WidgetManager`."""
-
-    def __init__(self, host: RustWidgetHost, widget_id: str, label: str) -> None:
-        self._host = host
-        self.widget_id = widget_id
-        self.label = label
-
-    def is_visible(self) -> bool:
-        return self._host.is_widget_visible(self.widget_id)
-
-    def start(self, hub: TelemetryHub) -> None:
-        self._host.attach_hub(hub)
-
-    def stop(self) -> None:
-        self._host.detach_hub()
-
-    def show(self) -> None:
-        self._host.set_widget_visible(self.widget_id, True)
-
-    def hide(self) -> None:
-        self._host.set_widget_visible(self.widget_id, False)

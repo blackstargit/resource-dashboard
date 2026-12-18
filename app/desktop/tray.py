@@ -295,16 +295,24 @@ def run_tray(
     widget_host: RustWidgetHost | None = None
     if widgets is None:
         widget_host = RustWidgetHost(on_open_dashboard=lambda: webbrowser.open(dashboard_url()))
-        for widget in widget_host.make_widgets():
-            widget_manager.register(widget)
     else:
         for widget in widgets:
             widget_manager.register(widget)
 
+    def _on_hub_ready(hub) -> None:
+        if widget_host is not None:
+            widget_host.attach_hub(hub)
+        widget_manager.attach_hub(hub)
+
+    def _on_stopping() -> None:
+        if widget_host is not None:
+            widget_host.detach_hub()
+        widget_manager.detach_hub()
+
     controller = ServerController(
         profile="desktop",
-        on_hub_ready=widget_manager.attach_hub,
-        on_stopping=widget_manager.detach_hub,
+        on_hub_ready=_on_hub_ready,
+        on_stopping=_on_stopping,
     )
     hicon, owns_icon = load_tray_icon(user32)
     taskbar_created_msg = user32.RegisterWindowMessageW("TaskbarCreated")
@@ -471,7 +479,7 @@ def run_tray(
             return 0
         elif msg == WM_DESTROY:
             _remove_icon(hwnd)
-            widget_manager.detach_hub()
+            _on_stopping()
             controller.stop()
             user32.PostQuitMessage(0)
             return 0
@@ -519,7 +527,7 @@ def run_tray(
     except KeyboardInterrupt:
         user32.DestroyWindow(hwnd)
     finally:
-        widget_manager.detach_hub()
+        _on_stopping()
         controller.stop()
         user32.UnregisterClassW(cls_name, hinst)
         if owns_icon and hicon:

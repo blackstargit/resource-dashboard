@@ -83,7 +83,7 @@ def main() -> None:
         seed_path = Path(args.seed_file) if args.seed_file else None
         raise SystemExit(run_seed_cli(port=args.port, seed_file=seed_path))
 
-    from app.win_tray import run_tray
+    from app.desktop.tray import run_tray
     raise SystemExit(run_tray(open_browser=args.open))
 
 

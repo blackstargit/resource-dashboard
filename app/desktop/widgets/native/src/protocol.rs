@@ -1,10 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WidgetsState {
     #[serde(default = "default_version")]
     pub version: u32,
+    #[serde(default)]
+    pub revision: u64,
     #[serde(default)]
     pub widgets: BTreeMap<String, WidgetConfig>,
 }
@@ -48,7 +52,7 @@ pub struct WidgetConfig {
     pub corner_radius: i32,
     #[serde(default = "default_true")]
     pub always_on_top: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub pin_above_taskbar: bool,
     #[serde(default)]
     pub locked: bool,
@@ -68,16 +72,16 @@ fn default_coord() -> i32 {
     -1
 }
 fn default_size() -> String {
-    "small".to_string()
+    "medium".to_string()
 }
 fn default_layout() -> String {
-    "horizontal".to_string()
+    "vertical".to_string()
 }
 fn default_bg_color() -> String {
     "#0F172A".to_string()
 }
 fn default_bg_opacity() -> u8 {
-    82
+    84
 }
 fn default_text_color() -> String {
     "#F8FAFC".to_string()
@@ -95,13 +99,13 @@ fn default_font_scale() -> f32 {
     1.0
 }
 fn default_corner_radius() -> i32 {
-    8
+    10
 }
 fn default_true() -> bool {
     true
 }
 fn default_refresh_ms() -> u32 {
-    500
+    1000
 }
 
 impl WidgetConfig {
@@ -395,6 +399,8 @@ pub struct TelemetrySnapshot {
     pub disk: Option<DiskTelemetry>,
     pub disks: Option<Vec<DriveEntry>>,
     pub top_processes: Option<Vec<ProcessEntry>>,
+    pub network_by_iface: HashMap<String, NetworkTelemetry>,
+    pub top_processes_by_sort: HashMap<String, Vec<ProcessEntry>>,
     pub system: Option<SystemTelemetry>,
     pub fps: Option<FpsTelemetry>,
     pub live_rings: LiveRingBuffers,
@@ -408,12 +414,16 @@ pub enum InboundMessage {
         state: WidgetsState,
         #[serde(default)]
         interfaces: Vec<String>,
+        #[serde(default)]
+        ack_seq: u64,
     },
     Telemetry {
         #[serde(default)]
         ts: f64,
         #[serde(default)]
         network: Option<NetworkTelemetry>,
+        #[serde(default)]
+        network_by_iface: Option<HashMap<String, NetworkTelemetry>>,
         #[serde(default)]
         cpu: Option<CpuTelemetry>,
         #[serde(default)]
@@ -426,6 +436,8 @@ pub enum InboundMessage {
         disks: Option<Vec<DriveEntry>>,
         #[serde(default)]
         top_processes: Option<Vec<ProcessEntry>>,
+        #[serde(default)]
+        top_processes_by_sort: Option<HashMap<String, Vec<ProcessEntry>>>,
         #[serde(default)]
         system: Option<SystemTelemetry>,
     },
@@ -445,12 +457,30 @@ pub enum OutboundMessage<'a> {
     },
     StateChanged {
         state: &'a WidgetsState,
+        #[serde(skip_serializing_if = "is_zero_u64")]
+        seq: u64,
+    },
+    WidgetMoved {
+        widget_id: &'a str,
+        x: i32,
+        y: i32,
+    },
+    WidgetPatch {
+        widget_id: &'a str,
+        patch: serde_json::Value,
+    },
+    StudioSelection {
+        widget_id: &'a str,
     },
     Action {
         action: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         widget_id: Option<&'a str>,
     },
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -593,13 +623,114 @@ pub fn default_block(block_type: &str) -> serde_json::Value {
     }
 }
 
+struct OutboundQueueState {
+    fifo: VecDeque<String>,
+    latest_state: Option<String>,
+    in_flight: bool,
+    closed: bool,
+}
+
+struct OutboundWriter {
+    state: Mutex<OutboundQueueState>,
+    cv: Condvar,
+}
+
+static OUTBOUND: OnceLock<OutboundWriter> = OnceLock::new();
+
+fn outbound_writer() -> &'static OutboundWriter {
+    OUTBOUND.get_or_init(|| {
+        let writer = OutboundWriter {
+            state: Mutex::new(OutboundQueueState {
+                fifo: VecDeque::new(),
+                latest_state: None,
+                in_flight: false,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        };
+        let _ = std::thread::Builder::new()
+            .name("rd-stdout-writer".to_string())
+            .spawn(|| {
+                use std::io::Write;
+                let w = outbound_writer();
+                loop {
+                    let next_line = {
+                        let mut st = w.state.lock().unwrap();
+                        loop {
+                            if let Some(line) = st.fifo.pop_front() {
+                                st.in_flight = true;
+                                break Some(line);
+                            }
+                            if let Some(line) = st.latest_state.take() {
+                                st.in_flight = true;
+                                break Some(line);
+                            }
+                            st.in_flight = false;
+                            w.cv.notify_all();
+                            if st.closed {
+                                break None;
+                            }
+                            st = w.cv.wait(st).unwrap();
+                        }
+                    };
+                    let Some(line) = next_line else {
+                        break;
+                    };
+                    let stdout = std::io::stdout();
+                    let mut lock = stdout.lock();
+                    if writeln!(lock, "{line}").is_err() || lock.flush().is_err() {
+                        let mut st = w.state.lock().unwrap();
+                        st.in_flight = false;
+                        st.closed = true;
+                        w.cv.notify_all();
+                        break;
+                    }
+                }
+            });
+        writer
+    })
+}
+
+/// Non-blocking IPC send: enqueues serialized JSON onto a dedicated background
+/// stdout writer thread so UI threads NEVER block on Windows' 4 KB pipe buffer.
+/// Consecutive `StateChanged` snapshots coalesce so only the newest state is written.
 pub fn send_outbound(msg: &OutboundMessage<'_>) {
-    if let Ok(line) = serde_json::to_string(msg) {
-        use std::io::Write;
-        let stdout = std::io::stdout();
-        let mut lock = stdout.lock();
-        let _ = writeln!(lock, "{line}");
-        let _ = lock.flush();
+    let Ok(line) = serde_json::to_string(msg) else {
+        return;
+    };
+    let is_state = matches!(msg, OutboundMessage::StateChanged { .. });
+    let w = outbound_writer();
+    let mut st = w.state.lock().unwrap();
+    if st.closed {
+        return;
+    }
+    if is_state {
+        st.latest_state = Some(line);
+    } else {
+        if st.fifo.len() >= 128 {
+            st.fifo.pop_front();
+        }
+        st.fifo.push_back(line);
+    }
+    w.cv.notify_one();
+}
+
+/// Wait briefly (up to `timeout`) for pending outbound IPC writes to flush on shutdown.
+pub fn flush_outbound(timeout: Duration) {
+    let Some(w) = OUTBOUND.get() else {
+        return;
+    };
+    let deadline = Instant::now() + timeout;
+    let mut st = w.state.lock().unwrap();
+    while !st.closed && (st.in_flight || !st.fifo.is_empty() || st.latest_state.is_some()) {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let (next, _) = w.cv.wait_timeout(st, rem).unwrap();
+        st = next;
     }
 }
 
@@ -612,7 +743,7 @@ mod tests {
         let raw_cfg = r#"{"type":"config","state":{"version":1,"widgets":{"net_speed":{"widget_id":"net_speed","kind":"net_speed","label":"Net Speed Pill","visible":true,"bg_opacity":0,"options":{"unit":"bits","interface":"Ethernet"}}}},"interfaces":["Ethernet","Wi-Fi"]}"#;
         let parsed: InboundMessage = serde_json::from_str(raw_cfg).expect("parse config");
         match parsed {
-            InboundMessage::Config { state, interfaces } => {
+            InboundMessage::Config { state, interfaces, .. } => {
                 assert_eq!(interfaces.len(), 2);
                 let w = state.widgets.get("net_speed").expect("net_speed");
                 assert!(w.visible);
@@ -633,5 +764,55 @@ mod tests {
             }
             _ => panic!("expected Telemetry"),
         }
+    }
+
+    #[test]
+    fn parse_ack_seq_maps_and_scoped_outbound_messages() {
+        let raw_cfg = r#"{"type":"config","ack_seq":7,"state":{"version":2,"revision":42,"widgets":{}},"interfaces":["Ethernet"]}"#;
+        let parsed: InboundMessage = serde_json::from_str(raw_cfg).expect("parse config");
+        match parsed {
+            InboundMessage::Config { state, ack_seq, .. } => {
+                assert_eq!(ack_seq, 7);
+                assert_eq!(state.revision, 42);
+            }
+            _ => panic!("expected Config"),
+        }
+
+        let raw_tel = r#"{"type":"telemetry","ts":1.0,"network_by_iface":{"Ethernet":{"rx_bytes_s":9000,"tx_bytes_s":1000,"interface":"Ethernet"}},"top_processes_by_sort":{"memory":[{"pid":1,"name":"chrome","cpu_percent":1.0,"memory_mb":512.0,"gpu_memory_mb":0.0}]}}"#;
+        let parsed_tel: InboundMessage = serde_json::from_str(raw_tel).expect("parse telemetry");
+        match parsed_tel {
+            InboundMessage::Telemetry {
+                network_by_iface,
+                top_processes_by_sort,
+                ..
+            } => {
+                assert_eq!(
+                    network_by_iface.unwrap().get("Ethernet").unwrap().rx_bytes_s,
+                    9000.0
+                );
+                assert_eq!(
+                    top_processes_by_sort.unwrap().get("memory").unwrap()[0].name,
+                    "chrome"
+                );
+            }
+            _ => panic!("expected Telemetry"),
+        }
+
+        let moved = serde_json::to_value(&OutboundMessage::WidgetMoved {
+            widget_id: "net_speed",
+            x: -1200,
+            y: -300,
+        })
+        .unwrap();
+        assert_eq!(moved["type"], "widget_moved");
+        assert_eq!(moved["x"], -1200);
+        assert_eq!(moved["y"], -300);
+
+        let sel = serde_json::to_value(&OutboundMessage::StudioSelection {
+            widget_id: "system_hud",
+        })
+        .unwrap();
+        assert_eq!(sel["type"], "studio_selection");
+        assert_eq!(sel["widget_id"], "system_hud");
     }
 }

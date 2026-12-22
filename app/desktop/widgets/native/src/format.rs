@@ -91,6 +91,18 @@ pub fn threshold_color<'a>(percent: f64, normal_hex: &'a str) -> &'a str {
     }
 }
 
+/// Truncate any generic label (process name, hostname, mount, project) cleanly
+/// without stripping GPU vendor prefixes.
+pub fn truncate_ellipsis(text: &str, max_chars: usize) -> String {
+    let s = text.trim();
+    if s.chars().count() > max_chars && max_chars >= 4 {
+        let truncated: String = s.chars().take(max_chars - 1).collect();
+        format!("{truncated}…")
+    } else {
+        s.to_string()
+    }
+}
+
 /// Shorten a GPU model name (`NVIDIA GeForce RTX 4070 Laptop GPU` -> `RTX 4070 Laptop`).
 pub fn short_gpu_name(name: &str, max_chars: usize) -> String {
     let mut s = name.trim().to_string();
@@ -110,12 +122,7 @@ pub fn short_gpu_name(name: &str, max_chars: usize) -> String {
     if let Some(rest) = s.strip_suffix(" GPU") {
         s = rest.trim().to_string();
     }
-    if s.chars().count() > max_chars && max_chars >= 4 {
-        let truncated: String = s.chars().take(max_chars - 1).collect();
-        format!("{truncated}…")
-    } else {
-        s
-    }
+    truncate_ellipsis(&s, max_chars)
 }
 
 /// Parse `#RRGGBB` into normalized `(r, g, b)` floats in `0.0..=1.0`.
@@ -168,5 +175,12 @@ mod tests {
         assert!((r - 1.0).abs() < 0.01);
         assert!((g - 0.502).abs() < 0.01);
         assert!(b.abs() < 0.01);
+    }
+
+    #[test]
+    fn truncate_ellipsis_preserves_vendor_prefixes() {
+        assert_eq!(truncate_ellipsis("Intel-PC", 12), "Intel-PC");
+        assert_eq!(truncate_ellipsis("NVIDIA-Overlay.exe", 24), "NVIDIA-Overlay.exe");
+        assert_eq!(truncate_ellipsis("AMD-Workstation-01", 10), "AMD-Works…");
     }
 }

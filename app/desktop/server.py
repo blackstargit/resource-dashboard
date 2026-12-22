@@ -56,6 +56,7 @@ class ServerController:
         self._on_hub_ready = on_hub_ready
         self._on_stopping = on_stopping
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._app: FastAPI | None = None
         self._server: _ThreadedUvicorn | None = None
         self._thread: threading.Thread | None = None
@@ -82,6 +83,10 @@ class ServerController:
             return "Stopped"
 
     def start(self) -> None:
+        with self._lifecycle_lock:
+            self._start_locked()
+
+    def _start_locked(self) -> None:
         hub: TelemetryHub | None = None
         with self._lock:
             if self._thread and self._thread.is_alive():
@@ -108,12 +113,20 @@ class ServerController:
             self._server = server
 
             def _run() -> None:
+                crashed = False
                 try:
                     server.run()
                 except BaseException as exc:
+                    crashed = True
                     with self._lock:
                         self._error = str(exc)
                     logger.exception("Embedded uvicorn server stopped with error")
+                finally:
+                    if crashed and self._on_stopping is not None:
+                        try:
+                            self._on_stopping()
+                        except Exception:
+                            logger.exception("on_stopping callback failed after server error")
 
             thread = threading.Thread(target=_run, name="uvicorn-tray", daemon=True)
             self._thread = thread
@@ -127,6 +140,10 @@ class ServerController:
                 logger.exception("on_hub_ready callback failed")
 
     def stop(self, timeout: float = 6.0) -> None:
+        with self._lifecycle_lock:
+            self._stop_locked(timeout=timeout)
+
+    def _stop_locked(self, timeout: float = 6.0) -> None:
         with self._lock:
             server = self._server
             thread = self._thread
@@ -153,5 +170,6 @@ class ServerController:
 
     def restart(self) -> None:
         logger.info("Restarting Resource Dashboard server from tray")
-        self.stop()
-        self.start()
+        with self._lifecycle_lock:
+            self._stop_locked()
+            self._start_locked()

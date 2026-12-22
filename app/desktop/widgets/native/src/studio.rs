@@ -1,13 +1,13 @@
 use crate::protocol::{
-    apply_style_preset, default_block, send_outbound, CpuTelemetry, DiskTelemetry, DriveEntry,
-    FpsTelemetry, GpuTelemetry, HistoryAppEntry, HistoryRangeData, InboundMessage,
+    apply_style_preset, default_block, flush_outbound, send_outbound, CpuTelemetry, DiskTelemetry,
+    DriveEntry, FpsTelemetry, GpuTelemetry, HistoryAppEntry, HistoryRangeData, InboundMessage,
     OutboundMessage, ProcessEntry, RamTelemetry, StylePreset, SystemTelemetry, TelemetrySnapshot,
     WidgetConfig, WidgetsState,
 };
 use crate::renderer::D2DRenderer;
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontId, Frame, Layout, Margin, RichText,
-    ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Vec2,
+    ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, TextureWrapMode, Vec2,
 };
 use std::collections::{HashSet, VecDeque};
 use std::io::BufRead;
@@ -319,7 +319,11 @@ pub fn slugify_widget_id(label: &str, existing: &HashSet<String>) -> String {
             return cand;
         }
     }
-    format!("{base}_new")
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{base}_{ts}")
 }
 
 struct NewWidgetModal {
@@ -346,16 +350,22 @@ struct StudioApp {
     state: WidgetsState,
     interfaces: Vec<String>,
     telemetry: TelemetrySnapshot,
+    telemetry_gen: u64,
     d2d: Option<D2DRenderer>,
     preview_tex: Option<TextureHandle>,
     preview_px: [usize; 2],
+    preview_cache_key: Option<(String, u64, String)>,
+    checker_tex: Option<TextureHandle>,
     selected_id: String,
+    last_notified_selection: String,
     active_tab: StudioTab,
     expanded_blocks: HashSet<usize>,
     new_modal: NewWidgetModal,
     inbox: Arc<Mutex<VecDeque<InboundMessage>>>,
     ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     dirty_since: Option<Instant>,
+    local_seq: u64,
+    last_acked_seq: u64,
     status_toast: Option<(String, Instant)>,
 }
 
@@ -368,20 +378,27 @@ impl StudioApp {
         Self {
             state: WidgetsState {
                 version: 2,
+                revision: 0,
                 widgets: Default::default(),
             },
             interfaces: Vec::new(),
             telemetry: TelemetrySnapshot::default(),
+            telemetry_gen: 0,
             d2d: D2DRenderer::new().ok(),
             preview_tex: None,
             preview_px: [0, 0],
+            preview_cache_key: None,
+            checker_tex: None,
             selected_id: focus_widget_id,
+            last_notified_selection: String::new(),
             active_tab: StudioTab::Content,
             expanded_blocks: HashSet::new(),
             new_modal: NewWidgetModal::default(),
             inbox,
             ctx_slot,
             dirty_since: None,
+            local_seq: 0,
+            last_acked_seq: 0,
             status_toast: None,
         }
     }
@@ -390,8 +407,18 @@ impl StudioApp {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
 
+    fn notify_selection_if_changed(&mut self) {
+        if !self.selected_id.is_empty() && self.selected_id != self.last_notified_selection {
+            self.last_notified_selection = self.selected_id.clone();
+            send_outbound(&OutboundMessage::StudioSelection {
+                widget_id: &self.selected_id,
+            });
+        }
+    }
+
     fn ensure_valid_selection(&mut self) {
         if !self.selected_id.is_empty() && self.state.widgets.contains_key(&self.selected_id) {
+            self.notify_selection_if_changed();
             return;
         }
         // Prefer first custom widget, else first built-in widget.
@@ -406,11 +433,16 @@ impl StudioApp {
         } else if let Some(first) = self.state.widgets.keys().next().cloned() {
             self.selected_id = first;
         }
+        self.notify_selection_if_changed();
     }
 
     fn emit_now(&mut self) {
         self.dirty_since = None;
-        send_outbound(&OutboundMessage::StateChanged { state: &self.state });
+        self.local_seq = self.local_seq.saturating_add(1);
+        send_outbound(&OutboundMessage::StateChanged {
+            state: &self.state,
+            seq: self.local_seq,
+        });
     }
 
     fn mark_debounced(&mut self) {
@@ -426,27 +458,47 @@ impl StudioApp {
         };
         for msg in msgs {
             match msg {
-                InboundMessage::Config { state, interfaces } => {
-                    self.state = state;
+                InboundMessage::Config {
+                    state,
+                    interfaces,
+                    ack_seq,
+                } => {
+                    self.last_acked_seq = self.last_acked_seq.max(ack_seq);
                     if !interfaces.is_empty() {
                         self.interfaces = interfaces;
+                    }
+                    // Never clobber pending or in-flight Studio edits with an older host snapshot.
+                    if self.dirty_since.is_some() || self.last_acked_seq < self.local_seq {
+                        for (wid, incoming) in &state.widgets {
+                            if let Some(local) = self.state.widgets.get_mut(wid) {
+                                local.x = incoming.x;
+                                local.y = incoming.y;
+                            }
+                        }
+                    } else {
+                        self.state = state;
                     }
                     self.ensure_valid_selection();
                 }
                 InboundMessage::Telemetry {
                     ts,
                     network,
+                    network_by_iface,
                     cpu,
                     ram,
                     gpus,
                     disk,
                     disks,
                     top_processes,
+                    top_processes_by_sort,
                     system,
                 } => {
                     self.telemetry.ts = ts;
                     if network.is_some() {
                         self.telemetry.network = network;
+                    }
+                    if let Some(map) = network_by_iface {
+                        self.telemetry.network_by_iface = map;
                     }
                     if cpu.is_some() {
                         self.telemetry.cpu = cpu;
@@ -466,17 +518,22 @@ impl StudioApp {
                     if top_processes.is_some() {
                         self.telemetry.top_processes = top_processes;
                     }
+                    if let Some(map) = top_processes_by_sort {
+                        self.telemetry.top_processes_by_sort = map;
+                    }
                     if system.is_some() {
                         self.telemetry.system = system;
                     }
                     let snap = self.telemetry.clone();
                     self.telemetry.live_rings.push_snapshot(&snap);
+                    self.telemetry_gen = self.telemetry_gen.wrapping_add(1);
                 }
                 InboundMessage::History(hist) => {
                     if !hist.range.is_empty() {
                         self.telemetry
                             .history_by_range
                             .insert(hist.range.clone(), hist);
+                        self.telemetry_gen = self.telemetry_gen.wrapping_add(1);
                     }
                 }
                 InboundMessage::Cmd { action, widget_id } => match action.as_str() {
@@ -484,6 +541,7 @@ impl StudioApp {
                         if !widget_id.is_empty() && self.state.widgets.contains_key(&widget_id) {
                             self.selected_id = widget_id;
                             self.expanded_blocks.clear();
+                            self.notify_selection_if_changed();
                         }
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -787,6 +845,7 @@ impl StudioApp {
         if resp.response.interact(Sense::click()).clicked() {
             self.selected_id = id.to_string();
             self.expanded_blocks.clear();
+            self.notify_selection_if_changed();
         }
         ui.add_space(2.0);
     }
@@ -962,7 +1021,9 @@ impl StudioApp {
                     }
 
                     if let Some((msg, at)) = &self.status_toast {
-                        if at.elapsed() < Duration::from_secs(3) {
+                        let elapsed = at.elapsed();
+                        if elapsed < Duration::from_secs(3) {
+                            ui.ctx().request_repaint_after(Duration::from_secs(3) - elapsed);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
                                     RichText::new(msg)
@@ -1195,24 +1256,54 @@ impl StudioApp {
         let Some(cfg) = self.state.widgets.get(&self.selected_id).cloned() else {
             return;
         };
-        let (snap, is_live) = self.preview_telemetry();
-        let (w, h) = crate::widgets::widget_dimensions(&cfg, &snap);
+        let is_live = self.telemetry.ts > 0.0;
+        let cfg_sig = serde_json::to_string(&cfg).unwrap_or_default();
+        let cache_key = (self.selected_id.clone(), self.telemetry_gen, cfg_sig);
+        let needs_render =
+            self.preview_tex.is_none() || self.preview_cache_key.as_ref() != Some(&cache_key);
 
-        // Render the exact Direct2D overlay pixels into an egui texture (1:1 WYSIWYG).
-        if let Some(d2d) = self.d2d.as_ref() {
-            if let Ok(rgba) = d2d.render_to_rgba(w, h, |r, wf, hf| {
-                crate::widgets::render_widget(r, &cfg, &snap, wf, hf)
-            }) {
-                let img = ColorImage::from_rgba_premultiplied([w as usize, h as usize], &rgba);
-                let opts = TextureOptions::NEAREST;
-                match self.preview_tex.as_mut() {
-                    Some(tex) => tex.set(img, opts),
-                    None => {
-                        self.preview_tex = Some(ui.ctx().load_texture("d2d_widget_preview", img, opts));
+        // Render the exact Direct2D overlay pixels ONLY when the widget config or
+        // telemetry generation actually changed (zero D2D/GL work on hover/scroll!).
+        if needs_render {
+            let (snap, _) = self.preview_telemetry();
+            let (w, h) = crate::widgets::widget_dimensions(&cfg, &snap);
+            if let Some(d2d) = self.d2d.as_ref() {
+                if let Ok(rgba) = d2d.render_to_rgba(w, h, |r, wf, hf| {
+                    crate::widgets::render_widget(r, &cfg, &snap, wf, hf)
+                }) {
+                    let img = ColorImage::from_rgba_premultiplied([w as usize, h as usize], &rgba);
+                    let opts = TextureOptions::NEAREST;
+                    match self.preview_tex.as_mut() {
+                        Some(tex) => tex.set(img, opts),
+                        None => {
+                            self.preview_tex =
+                                Some(ui.ctx().load_texture("d2d_widget_preview", img, opts));
+                        }
                     }
+                    self.preview_px = [w as usize, h as usize];
+                    self.preview_cache_key = Some(cache_key);
                 }
-                self.preview_px = [w as usize, h as usize];
             }
+        }
+
+        let w = self.preview_px[0] as i32;
+        let h = self.preview_px[1] as i32;
+
+        // Lazily create a single 2x2 repeating checkerboard texture (1 quad instead of 4,800!).
+        if self.checker_tex.is_none() {
+            let a = Color32::from_rgb(18, 26, 44);
+            let b = Color32::from_rgb(24, 34, 56);
+            let img = ColorImage {
+                size: [2, 2],
+                pixels: vec![a, b, b, a],
+            };
+            let opts = TextureOptions {
+                magnification: egui::TextureFilter::Nearest,
+                minification: egui::TextureFilter::Nearest,
+                wrap_mode: TextureWrapMode::Repeat,
+                mipmap_mode: None,
+            };
+            self.checker_tex = Some(ui.ctx().load_texture("studio_checker_2x2", img, opts));
         }
 
         Frame::new()
@@ -1254,14 +1345,13 @@ impl StudioApp {
                 ui.add_space(10.0);
 
                 if let Some(tex) = &self.preview_tex {
+                    let stage_pad = Vec2::new(16.0, 14.0);
                     let nat_w = self.preview_px[0].max(1) as f32;
                     let nat_h = self.preview_px[1].max(1) as f32;
-                    let max_w = (ui.available_width() - 8.0).max(80.0);
+                    let max_w = (ui.available_width() - stage_pad.x * 2.0 - 4.0).max(80.0);
                     let fit = (max_w / nat_w).min(1.0);
                     let disp = Vec2::new((nat_w * fit).round(), (nat_h * fit).round());
 
-                    // Draw a subtle desktop-like checkerboard stage behind transparent widgets.
-                    let stage_pad = Vec2::new(16.0, 14.0);
                     let (stage_rect, _) = ui.allocate_exact_size(
                         Vec2::new(disp.x + stage_pad.x * 2.0, disp.y + stage_pad.y * 2.0),
                         Sense::hover(),
@@ -1269,24 +1359,12 @@ impl StudioApp {
                     let painter = ui.painter();
                     painter.rect_filled(stage_rect, CornerRadius::same(8), Color32::from_rgb(18, 26, 44));
                     if cfg.bg_opacity < 100 {
-                        let cell = 10.0;
-                        let cols = ((stage_rect.width() / cell).ceil() as usize).min(120);
-                        let rows = ((stage_rect.height() / cell).ceil() as usize).min(80);
-                        for r in 0..rows {
-                            for c in 0..cols {
-                                if (r + c) % 2 == 0 {
-                                    let x0 = stage_rect.min.x + (c as f32) * cell;
-                                    let y0 = stage_rect.min.y + (r as f32) * cell;
-                                    let rect = egui::Rect::from_min_max(
-                                        egui::pos2(x0, y0),
-                                        egui::pos2(
-                                            (x0 + cell).min(stage_rect.max.x),
-                                            (y0 + cell).min(stage_rect.max.y),
-                                        ),
-                                    );
-                                    painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(24, 34, 56));
-                                }
-                            }
+                        if let Some(checker) = &self.checker_tex {
+                            let uv = egui::Rect::from_min_max(
+                                egui::pos2(0.0, 0.0),
+                                egui::pos2(stage_rect.width() / 20.0, stage_rect.height() / 20.0),
+                            );
+                            painter.image(checker.id(), stage_rect.shrink(1.0), uv, Color32::WHITE);
                         }
                     }
                     painter.rect_stroke(
@@ -1512,7 +1590,20 @@ impl StudioApp {
         } else if let Some(i) = remove_idx {
             cfg.blocks.remove(i);
             cfg.kind = "custom".to_string();
-            self.expanded_blocks.clear();
+            let shifted: HashSet<usize> = self
+                .expanded_blocks
+                .iter()
+                .filter_map(|&idx| {
+                    if idx == i {
+                        None
+                    } else if idx > i {
+                        Some(idx - 1)
+                    } else {
+                        Some(idx)
+                    }
+                })
+                .collect();
+            self.expanded_blocks = shifted;
             immediate = true;
         }
 
@@ -2088,7 +2179,7 @@ impl StudioApp {
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let pos_str = if cfg.x < 0 && cfg.y < 0 {
+                let pos_str = if cfg.x == -1 && cfg.y == -1 {
                     "Auto (Default bottom-right)".to_string()
                 } else {
                     format!("X: {} px,  Y: {} px", cfg.x, cfg.y)
@@ -2273,6 +2364,7 @@ impl eframe::App for StudioApp {
         if self.dirty_since.is_some() {
             self.emit_now();
         }
+        flush_outbound(Duration::from_millis(400));
     }
 }
 
@@ -2472,15 +2564,19 @@ pub fn run_studio(focus_widget_id: String) {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if let Ok(msg) = serde_json::from_str::<InboundMessage>(trimmed) {
-                        let is_quit =
-                            matches!(&msg, InboundMessage::Cmd { action, .. } if action == "quit");
-                        inbox_bg.lock().unwrap().push_back(msg);
-                        if let Some(ctx) = ctx_bg.lock().unwrap().as_ref() {
-                            ctx.request_repaint();
+                    match serde_json::from_str::<InboundMessage>(trimmed) {
+                        Ok(msg) => {
+                            let is_quit = matches!(&msg, InboundMessage::Cmd { action, .. } if action == "quit");
+                            inbox_bg.lock().unwrap().push_back(msg);
+                            if let Some(ctx) = ctx_bg.lock().unwrap().as_ref() {
+                                ctx.request_repaint();
+                            }
+                            if is_quit {
+                                break;
+                            }
                         }
-                        if is_quit {
-                            break;
+                        Err(err) => {
+                            eprintln!("Studio invalid IPC JSON: {err}");
                         }
                     }
                 }

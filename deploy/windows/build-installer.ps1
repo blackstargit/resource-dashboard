@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Build the compiled Windows executable (Nuitka) and production Inno Setup installer.
 
@@ -206,6 +206,10 @@ if (-not $SkipWidgets -and (Test-Path $WidgetsManifest)) {
     Copy-Item -Path $BuiltWidgetsExe -Destination (Join-Path $CompiledDistDir "rd-widgets.exe") -Force
     Write-Host "    Bundled rd-widgets.exe into $CompiledDistDir"
 } else {
+    $StaleWidgetsExe = Join-Path $CompiledDistDir "rd-widgets.exe"
+    if (Test-Path $StaleWidgetsExe) {
+        Remove-Item -Path $StaleWidgetsExe -Force
+    }
     Write-Host "==> Stage 4/5: Skipped rd-widgets.exe build."
 }
 

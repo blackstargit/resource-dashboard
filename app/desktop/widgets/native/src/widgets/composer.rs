@@ -8,8 +8,12 @@
 //! Both the live desktop overlays and Widget Studio's 1:1 preview execute this
 //! exact module via `D2DRenderer`, making preview/widget drift structurally impossible.
 
-use crate::format::{format_speed, format_speed_compact, short_gpu_name, threshold_color};
-use crate::protocol::{default_block, GpuTelemetry, TelemetrySnapshot, WidgetConfig};
+use crate::format::{
+    format_speed, format_speed_compact, short_gpu_name, threshold_color, truncate_ellipsis,
+};
+use crate::protocol::{
+    default_block, GpuTelemetry, NetworkTelemetry, ProcessEntry, TelemetrySnapshot, WidgetConfig,
+};
 use crate::renderer::D2DRenderer;
 use crate::widgets::fps_badge::{format_fps_summary_opts, fps_status_color};
 use serde_json::Value;
@@ -193,6 +197,24 @@ fn select_gpus<'a>(blk: &Value, telemetry: &'a TelemetrySnapshot) -> Vec<(usize,
     valid.into_iter().take(1).enumerate().collect()
 }
 
+fn network_for_block<'a>(blk: &Value, telemetry: &'a TelemetrySnapshot) -> Option<&'a NetworkTelemetry> {
+    let iface = b_str(blk, "interface", "auto").trim();
+    if !iface.is_empty() && iface != "auto" {
+        if let Some(net) = telemetry.network_by_iface.get(iface) {
+            return Some(net);
+        }
+    }
+    telemetry.network.as_ref()
+}
+
+fn top_procs_for_block<'a>(blk: &Value, telemetry: &'a TelemetrySnapshot) -> Option<&'a [ProcessEntry]> {
+    let sort = b_str(blk, "sort_by", "cpu");
+    if let Some(list) = telemetry.top_processes_by_sort.get(sort) {
+        return Some(list.as_slice());
+    }
+    telemetry.top_processes.as_deref()
+}
+
 /// Exact proportional unscaled width for one block in Horizontal orientation.
 /// Shared by `dimensions()` and `render_horizontal()` so slots never clip or drift.
 fn horizontal_block_width(blk: &Value, telemetry: &TelemetrySnapshot) -> f32 {
@@ -334,20 +356,26 @@ fn block_height_vertical(blk: &Value, telemetry: &TelemetrySnapshot, expanded: b
         }
         "ram" => {
             let mut h = if b_bool(blk, "show_bar", true) { 27.0 } else { 20.0 };
-            if b_bool(blk, "show_swap", false) || expanded {
+            let has_swap = telemetry
+                .ram
+                .as_ref()
+                .map(|r| r.swap_total_gb > 0.05)
+                .unwrap_or(false);
+            if has_swap && (b_bool(blk, "show_swap", false) || expanded) {
                 h += 13.0;
             }
             h
         }
         "gpu" => {
             let count = select_gpus(blk, telemetry).len().max(1) as f32;
+            let show_bars = b_bool(blk, "show_bars", true);
             let extra_details = b_bool(blk, "show_power", false)
                 || b_bool(blk, "show_clocks", false)
                 || b_bool(blk, "show_fan", false)
                 || expanded;
             let per_gpu = if extra_details {
-                52.0
-            } else if b_bool(blk, "show_bars", true) {
+                if show_bars { 52.0 } else { 44.0 }
+            } else if show_bars {
                 29.0
             } else {
                 21.0
@@ -422,7 +450,8 @@ fn block_height_vertical(blk: &Value, telemetry: &TelemetrySnapshot, expanded: b
                 .map(|h| h.top_apps.len().min(count))
                 .unwrap_or(count)
                 .max(1);
-            18.0 + (actual as f32) * 26.0
+            let per = if b_bool(blk, "show_bars", true) { 26.0 } else { 19.0 };
+            18.0 + (actual as f32) * per
         }
         "system_info" => 21.0,
         _ => 21.0,
@@ -570,9 +599,7 @@ fn render_horizontal(
             "network" => {
                 let unit = b_str(blk, "unit", "bytes");
                 let arrows = b_bool(blk, "show_arrows", true);
-                let (rx, tx) = telemetry
-                    .network
-                    .as_ref()
+                let (rx, tx) = network_for_block(blk, telemetry)
                     .map(|n| (n.rx_bytes_s, n.tx_bytes_s))
                     .unwrap_or((0.0, 0.0));
                 let dn = if arrows {
@@ -799,13 +826,26 @@ fn render_horizontal(
                 )?;
             }
             "top_processes" => {
-                let val = telemetry
-                    .top_processes
-                    .as_ref()
+                let sort = b_str(blk, "sort_by", "cpu");
+                let val = top_procs_for_block(blk, telemetry)
                     .and_then(|v| v.first())
                     .map(|p| {
                         let nm = if p.group.is_empty() { &p.name } else { &p.group };
-                        format!("{} {:.0}%", short_gpu_name(nm, 10), p.cpu_percent)
+                        let metric = match sort {
+                            "memory" => {
+                                if p.memory_mb >= 1024.0 {
+                                    format!("{:.1}G", p.memory_mb / 1024.0)
+                                } else {
+                                    format!("{:.0}M", p.memory_mb)
+                                }
+                            }
+                            "gpu_memory" => p
+                                .gpu_memory_mb
+                                .map(|gm| format!("{:.0}M", gm))
+                                .unwrap_or_else(|| format!("{:.0}%", p.cpu_percent)),
+                            _ => format!("{:.0}%", p.cpu_percent),
+                        };
+                        format!("{} {}", truncate_ellipsis(nm, 10), metric)
                     })
                     .unwrap_or_else(|| "—".to_string());
                 let lw = 30.0 * s;
@@ -918,14 +958,28 @@ fn render_horizontal(
                 )?;
             }
             "system_info" => {
-                let val = telemetry
-                    .system
-                    .as_ref()
-                    .map(|sys| format_uptime(sys.uptime_seconds))
-                    .unwrap_or_else(|| "—".to_string());
-                let lw = 24.0 * s;
+                let mut parts = Vec::new();
+                if let Some(sys) = telemetry.system.as_ref() {
+                    if b_bool(blk, "show_hostname", true) && !sys.hostname.is_empty() {
+                        parts.push(truncate_ellipsis(&sys.hostname, 10));
+                    }
+                    if b_bool(blk, "show_uptime", true) {
+                        parts.push(format_uptime(sys.uptime_seconds));
+                    }
+                    if b_bool(blk, "show_battery", true) {
+                        if let Some(bp) = sys.battery_percent {
+                            parts.push(format!("{:.0}%", bp));
+                        }
+                    }
+                }
+                let val = if parts.is_empty() {
+                    "—".to_string()
+                } else {
+                    parts.join(" · ")
+                };
+                let lw = 28.0 * s;
                 renderer.draw_text_crisp(
-                    "UP",
+                    "SYS",
                     &lbl_fmt,
                     D2D_RECT_F { left: x, top: 0.0, right: x + lw, bottom: height },
                     &cfg.text_color,
@@ -964,7 +1018,6 @@ fn render_vertical(
 
     let hdr_fmt = renderer.create_text_format("Segoe UI", (10.5 * s).clamp(8.5, 20.0), true, false)?;
     let lbl_fmt = renderer.create_text_format("Segoe UI", (11.2 * s).clamp(9.0, 22.0), true, false)?;
-    let val_l_fmt = renderer.create_text_format("Cascadia Mono", (11.4 * s).clamp(8.5, 22.0), true, false)?;
     let val_fmt = renderer.create_text_format("Cascadia Mono", (11.2 * s).clamp(8.5, 22.0), true, true)?;
     let sub_fmt = renderer.create_text_format("Segoe UI", (9.8 * s).clamp(8.5, 18.0), false, false)?;
     let cell_fmt = renderer.create_text_format("Cascadia Mono", (9.2 * s).clamp(8.0, 16.0), true, true)?;
@@ -1176,7 +1229,13 @@ fn render_vertical(
                     || b_bool(blk, "show_clocks", false)
                     || b_bool(blk, "show_fan", false)
                     || expanded;
-                let step = (if extra_details { 52.0 } else if show_bars { 29.0 } else { 21.0 }) * s;
+                let step = (if extra_details {
+                    if show_bars { 52.0 } else { 44.0 }
+                } else if show_bars {
+                    29.0
+                } else {
+                    21.0
+                }) * s;
                 if gpus.is_empty() {
                     renderer.draw_text_crisp(
                         "GPU",
@@ -1282,7 +1341,7 @@ fn render_vertical(
                                 }
                             }
                             if !det.is_empty() {
-                                let dy = gy + text_h + bar_h + 4.0 * s;
+                                let dy = gy + text_h + if show_bars { bar_h + 4.0 * s } else { 2.0 * s };
                                 renderer.draw_text_crisp(
                                     &det.join(" · "),
                                     &sub_fmt,
@@ -1300,9 +1359,7 @@ fn render_vertical(
                 // Truly vertical stacked network rows with full download_color & upload_color theming.
                 let unit = b_str(blk, "unit", "bytes");
                 let arrows = b_bool(blk, "show_arrows", true);
-                let (rx, tx, rx_gb, tx_gb) = telemetry
-                    .network
-                    .as_ref()
+                let (rx, tx, rx_gb, tx_gb) = network_for_block(blk, telemetry)
                     .map(|n| (n.rx_bytes_s, n.tx_bytes_s, n.rx_total_gb, n.tx_total_gb))
                     .unwrap_or((0.0, 0.0, 0.0, 0.0));
                 let row_h = 17.5 * s;
@@ -1363,7 +1420,7 @@ fn render_vertical(
                     if let Some(list) = telemetry.disks.as_ref() {
                         for drv in list.iter().take(max_d) {
                             let col = threshold_color(drv.percent, &cfg.accent_color);
-                            let lbl = short_gpu_name(
+                            let lbl = truncate_ellipsis(
                                 if drv.mount.is_empty() { &drv.device } else { &drv.mount },
                                 10,
                             );
@@ -1465,27 +1522,57 @@ fn render_vertical(
                     shadow,
                 )?;
                 let mut py = y + 17.0 * s;
-                if let Some(procs) = telemetry.top_processes.as_ref() {
+                if let Some(procs) = top_procs_for_block(blk, telemetry) {
                     for p in procs.iter().take(count) {
                         let base_name = if p.group.is_empty() { &p.name } else { &p.group };
                         let name = if show_pid {
-                            format!("{} [{}]", short_gpu_name(base_name, 11), p.pid)
+                            format!("{} [{}]", truncate_ellipsis(base_name, 11), p.pid)
                         } else {
-                            short_gpu_name(base_name, 14)
+                            truncate_ellipsis(base_name, 14)
                         };
-                        let mut metrics = vec![format!("{:.1}%", p.cpu_percent)];
-                        if show_ram {
-                            if p.memory_mb >= 1024.0 {
-                                metrics.push(format!("{:.1}G", p.memory_mb / 1024.0));
-                            } else {
-                                metrics.push(format!("{:.0}M", p.memory_mb));
+                        let ram_str = if p.memory_mb >= 1024.0 {
+                            format!("{:.1}G", p.memory_mb / 1024.0)
+                        } else {
+                            format!("{:.0}M", p.memory_mb)
+                        };
+                        let mut metrics = Vec::new();
+                        match sort {
+                            "memory" => {
+                                metrics.push(ram_str.clone());
+                                metrics.push(format!("{:.1}%", p.cpu_percent));
+                                if show_vram {
+                                    if let Some(gm) = p.gpu_memory_mb {
+                                        metrics.push(format!("V:{:.0}M", gm));
+                                    }
+                                }
+                            }
+                            "gpu_memory" => {
+                                if let Some(gm) = p.gpu_memory_mb {
+                                    metrics.push(format!("V:{:.0}M", gm));
+                                } else {
+                                    metrics.push("V:0M".to_string());
+                                }
+                                metrics.push(format!("{:.1}%", p.cpu_percent));
+                                if show_ram {
+                                    metrics.push(ram_str.clone());
+                                }
+                            }
+                            _ => {
+                                metrics.push(format!("{:.1}%", p.cpu_percent));
+                                if show_ram {
+                                    metrics.push(ram_str.clone());
+                                }
+                                if show_vram {
+                                    if let Some(gm) = p.gpu_memory_mb {
+                                        metrics.push(format!("V:{:.0}M", gm));
+                                    }
+                                }
                             }
                         }
-                        if show_vram {
-                            if let Some(gm) = p.gpu_memory_mb {
-                                metrics.push(format!("V:{:.0}M", gm));
-                            }
-                        }
+                        let metric_col = match sort {
+                            "memory" | "gpu_memory" => cfg.accent_color.as_str(),
+                            _ => threshold_color(p.cpu_percent, &cfg.accent_color),
+                        };
                         renderer.draw_text_crisp(
                             &name,
                             &sub_fmt,
@@ -1507,7 +1594,7 @@ fn render_vertical(
                                 right: width - pad_x,
                                 bottom: py + 16.0 * s,
                             },
-                            threshold_color(p.cpu_percent, &cfg.accent_color),
+                            metric_col,
                             shadow,
                         )?;
                         py += 19.0 * s;
@@ -1719,7 +1806,7 @@ fn render_vertical(
                             format!("{:.2}h CPU", a.cpu_core_hours)
                         };
                         renderer.draw_text_crisp(
-                            &short_gpu_name(&a.project, 15),
+                            &truncate_ellipsis(&a.project, 15),
                             &sub_fmt,
                             D2D_RECT_F {
                                 left: pad_x,
@@ -1757,7 +1844,7 @@ fn render_vertical(
                                 transparent_bg,
                             )?;
                         }
-                        ay += 26.0 * s;
+                        ay += (if show_bars { 26.0 } else { 19.0 }) * s;
                     }
                 }
             }
@@ -1765,7 +1852,7 @@ fn render_vertical(
                 let mut parts = Vec::new();
                 if let Some(sys) = telemetry.system.as_ref() {
                     if b_bool(blk, "show_hostname", true) && !sys.hostname.is_empty() {
-                        parts.push(short_gpu_name(&sys.hostname, 12));
+                        parts.push(truncate_ellipsis(&sys.hostname, 12));
                     }
                     if b_bool(blk, "show_uptime", true) {
                         parts.push(format!("Up {}", format_uptime(sys.uptime_seconds)));
@@ -1776,7 +1863,6 @@ fn render_vertical(
                         }
                     }
                 }
-                let _ = &val_l_fmt;
                 renderer.draw_text_crisp(
                     "SYS",
                     &lbl_fmt,
@@ -1923,5 +2009,78 @@ mod tests {
         }
         assert!(cyan_px > 10, "expected cyan download pixels in rendered bitmap, got {cyan_px}");
         assert!(green_px > 10, "expected green upload/FPS pixels in rendered bitmap, got {green_px}");
+    }
+
+    #[test]
+    fn per_block_network_and_top_processes_routing() {
+        let mut snap = TelemetrySnapshot::default();
+        snap.network = Some(NetworkTelemetry {
+            rx_bytes_s: 100.0,
+            tx_bytes_s: 50.0,
+            rx_total_gb: 0.0,
+            tx_total_gb: 0.0,
+            interface: "auto".to_string(),
+        });
+        snap.network_by_iface.insert(
+            "Ethernet".to_string(),
+            NetworkTelemetry {
+                rx_bytes_s: 99_000.0,
+                tx_bytes_s: 12_000.0,
+                rx_total_gb: 1.0,
+                tx_total_gb: 0.5,
+                interface: "Ethernet".to_string(),
+            },
+        );
+        snap.top_processes_by_sort.insert(
+            "memory".to_string(),
+            vec![crate::protocol::ProcessEntry {
+                pid: 42,
+                name: "rust-analyzer".to_string(),
+                group: "rust-analyzer".to_string(),
+                cpu_percent: 3.0,
+                memory_mb: 2048.0,
+                gpu_memory_mb: None,
+            }],
+        );
+        snap.top_processes_by_sort.insert(
+            "gpu_memory".to_string(),
+            vec![crate::protocol::ProcessEntry {
+                pid: 99,
+                name: "blender".to_string(),
+                group: "blender".to_string(),
+                cpu_percent: 12.0,
+                memory_mb: 1024.0,
+                gpu_memory_mb: Some(4096.0),
+            }],
+        );
+
+        let eth_blk = serde_json::json!({"type": "network", "interface": "Ethernet"});
+        let auto_blk = serde_json::json!({"type": "network", "interface": "auto"});
+        assert_eq!(network_for_block(&eth_blk, &snap).unwrap().rx_bytes_s, 99_000.0);
+        assert_eq!(network_for_block(&auto_blk, &snap).unwrap().rx_bytes_s, 100.0);
+
+        let mem_blk = serde_json::json!({"type": "top_processes", "sort_by": "memory"});
+        let vram_blk = serde_json::json!({"type": "top_processes", "sort_by": "gpu_memory"});
+        assert_eq!(top_procs_for_block(&mem_blk, &snap).unwrap()[0].name, "rust-analyzer");
+        assert_eq!(top_procs_for_block(&vram_blk, &snap).unwrap()[0].name, "blender");
+
+        // Ensure rendering a sort_by="memory" & "gpu_memory" widget via D2D succeeds cleanly.
+        let renderer = D2DRenderer::new().expect("Direct2D init");
+        let cfg: WidgetConfig = serde_json::from_value(serde_json::json!({
+            "widget_id": "procs_test",
+            "kind": "custom",
+            "label": "Procs",
+            "layout": "vertical",
+            "blocks": [
+                {"type": "top_processes", "count": 3, "sort_by": "memory"},
+                {"type": "top_processes", "count": 3, "sort_by": "gpu_memory", "show_vram": true}
+            ]
+        }))
+        .unwrap();
+        let (w, h) = dimensions(&cfg, &snap);
+        let rgba = renderer
+            .render_to_rgba(w, h, |r, wf, hf| render(r, &cfg, &snap, wf, hf))
+            .expect("render top_processes");
+        assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
     }
 }

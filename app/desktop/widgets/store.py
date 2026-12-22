@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import time
 from typing import Any
 import uuid
 
@@ -33,6 +34,17 @@ _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _SAFE_ID_RE = re.compile(r"[^a-z0-9_-]+")
 _VALID_SIZES = frozenset({"small", "medium", "large"})
 _VALID_LAYOUTS = frozenset({"horizontal", "vertical", "stacked", "compact", "card", "expanded"})
+
+
+def _normalize_layout(raw_layout: Any, default: str) -> str:
+    s = str(raw_layout or "").strip().lower()
+    if s in ("horizontal", "compact"):
+        return "horizontal"
+    if s in ("vertical", "card", "stacked"):
+        return "vertical"
+    if s == "expanded":
+        return "expanded"
+    return default
 
 BLOCK_DEFAULTS: dict[str, dict[str, Any]] = {
     "cpu": {
@@ -257,7 +269,7 @@ DEFAULT_WIDGETS: dict[str, dict[str, Any]] = {
         "system_hud",
         "System Overview HUD",
         size="medium",
-        layout="card",
+        layout="vertical",
         refresh_ms=1000,
         options={
             "show_cpu": True,
@@ -313,7 +325,7 @@ DEFAULT_WIDGETS: dict[str, dict[str, Any]] = {
         "multi_gpu_card",
         "Multi-GPU Detail Card",
         size="medium",
-        layout="card",
+        layout="vertical",
         accent_color="#34D399",
         upload_color="#F59E0B",
         blocks=[
@@ -335,7 +347,7 @@ DEFAULT_WIDGETS: dict[str, dict[str, Any]] = {
         "cpu_cores",
         "CPU Per-Core Bars",
         size="medium",
-        layout="horizontal",
+        layout="vertical",
         blocks=[make_block("cpu", mode="bars", show_freq=True, show_bar=False)],
     ),
     "storage_drives": _base_widget(
@@ -343,7 +355,7 @@ DEFAULT_WIDGETS: dict[str, dict[str, Any]] = {
         "storage_drives",
         "Storage & Drives Card",
         size="medium",
-        layout="card",
+        layout="vertical",
         refresh_ms=2000,
         blocks=[make_block("storage", mode="all", max_drives=6, show_free=True, show_bars=True)],
     ),
@@ -352,7 +364,7 @@ DEFAULT_WIDGETS: dict[str, dict[str, Any]] = {
         "top_processes",
         "Top Processes Monitor",
         size="medium",
-        layout="card",
+        layout="vertical",
         refresh_ms=2000,
         options={"sort_by": "cpu", "max_rows": 5},
         blocks=[make_block("top_processes", count=5, sort_by="cpu", show_ram=True)],
@@ -375,7 +387,7 @@ DEFAULT_WIDGETS: dict[str, dict[str, Any]] = {
         "live_sparkline",
         "Live Sparkline Graph",
         size="medium",
-        layout="card",
+        layout="vertical",
         options={"metric": "cpu"},
         blocks=[make_block("sparkline", metric="cpu", height="compact")],
     ),
@@ -384,7 +396,7 @@ DEFAULT_WIDGETS: dict[str, dict[str, Any]] = {
         "history_summary",
         "History Summary Card",
         size="medium",
-        layout="card",
+        layout="vertical",
         refresh_ms=2000,
         options={"range": "24h"},
         blocks=[make_block("history_summary", range="24h")],
@@ -394,7 +406,7 @@ DEFAULT_WIDGETS: dict[str, dict[str, Any]] = {
         "top_apps_history",
         "Top Apps History Card",
         size="medium",
-        layout="card",
+        layout="vertical",
         refresh_ms=2000,
         options={"range": "24h", "max_rows": 5},
         blocks=[make_block("top_apps_history", range="24h", count=5, show_bars=True)],
@@ -502,6 +514,71 @@ def _slugify_widget_id(label: str, existing: set[str]) -> str:
     return f"custom_{uuid.uuid4().hex[:8]}"
 
 
+def _project_options_to_blocks(
+    widget_id: str,
+    opts: dict[str, Any],
+    default_blocks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Project migrated v1 `options` onto canonical v2 `blocks[]` so no user settings are dropped."""
+    blocks = deepcopy(default_blocks)
+    if widget_id == "net_speed" and blocks:
+        blocks[0] = sanitize_block({
+            **blocks[0],
+            "unit": opts.get("unit", blocks[0].get("unit", "bytes")),
+            "interface": opts.get("interface", blocks[0].get("interface", "auto")),
+            "show_arrows": opts.get("show_arrows", blocks[0].get("show_arrows", True)),
+        })
+    elif widget_id == "gpu_pill" and blocks:
+        blocks[0] = sanitize_block({
+            **blocks[0],
+            "target": str(opts.get("gpu_index", 0)),
+        })
+    elif widget_id == "top_processes" and blocks:
+        blocks[0] = sanitize_block({
+            **blocks[0],
+            "sort_by": opts.get("sort_by", blocks[0].get("sort_by", "cpu")),
+            "count": opts.get("max_rows", blocks[0].get("count", 5)),
+        })
+    elif widget_id == "live_sparkline" and blocks:
+        blocks[0] = sanitize_block({
+            **blocks[0],
+            "metric": opts.get("metric", blocks[0].get("metric", "cpu")),
+        })
+    elif widget_id == "history_summary" and blocks:
+        blocks[0] = sanitize_block({
+            **blocks[0],
+            "range": opts.get("range", blocks[0].get("range", "24h")),
+        })
+    elif widget_id == "top_apps_history" and blocks:
+        blocks[0] = sanitize_block({
+            **blocks[0],
+            "range": opts.get("range", blocks[0].get("range", "24h")),
+            "count": opts.get("max_rows", blocks[0].get("count", 5)),
+        })
+    elif widget_id == "system_hud":
+        show_bars = bool(opts.get("show_bars", True))
+        projected: list[dict[str, Any]] = []
+        if opts.get("show_cpu", True):
+            projected.append(make_block("cpu", show_freq=True, show_bar=show_bars))
+        if opts.get("show_ram", True):
+            projected.append(make_block("ram", format="gb_pct", show_bar=show_bars))
+        if opts.get("show_gpu", True):
+            projected.append(
+                make_block("gpu", target="all", show_load=True, show_vram=True, show_temp=True, show_bars=show_bars)
+            )
+        if opts.get("show_network", True):
+            projected.append(make_block("network", unit=opts.get("unit", "bytes"), show_arrows=True))
+        if opts.get("show_disk", True):
+            projected.append(make_block("storage", mode="primary", show_free=True, show_bars=show_bars))
+        if opts.get("show_top_process", True):
+            projected.append(make_block("top_processes", count=1, sort_by="cpu", show_ram=False))
+        if opts.get("show_fps", False):
+            projected.append(make_block("fps"))
+        if projected:
+            blocks = projected
+    return blocks
+
+
 def _sanitize_widget(widget_id: str, raw: dict[str, Any] | None) -> dict[str, Any]:
     if widget_id in DEFAULT_WIDGETS:
         base = deepcopy(DEFAULT_WIDGETS[widget_id])
@@ -537,8 +614,7 @@ def _sanitize_widget(widget_id: str, raw: dict[str, Any] | None) -> dict[str, An
     size = str(raw.get("size", base["size"])).strip().lower()
     base["size"] = size if size in _VALID_SIZES else base["size"]
 
-    layout = str(raw.get("layout", base["layout"])).strip().lower()
-    base["layout"] = layout if layout in _VALID_LAYOUTS else base["layout"]
+    base["layout"] = _normalize_layout(raw.get("layout", base["layout"]), base["layout"])
 
     base["bg_color"] = _valid_hex(raw.get("bg_color"), base["bg_color"])
     base["bg_opacity"] = _clamp_int(raw.get("bg_opacity", base["bg_opacity"]), 0, 100, base["bg_opacity"])
@@ -589,8 +665,11 @@ def _sanitize_widget(widget_id: str, raw: dict[str, Any] | None) -> dict[str, An
     raw_blocks = raw.get("blocks")
     if isinstance(raw_blocks, list) and raw_blocks:
         base["blocks"] = [sanitize_block(b) for b in raw_blocks[:16] if isinstance(b, dict)]
-    elif not base.get("blocks") and widget_id in DEFAULT_WIDGETS:
-        base["blocks"] = deepcopy(DEFAULT_WIDGETS[widget_id]["blocks"])
+    elif widget_id in DEFAULT_WIDGETS:
+        # V1 -> V2 migration (or missing blocks): project saved legacy `options` into blocks[].
+        base["blocks"] = _project_options_to_blocks(
+            widget_id, base["options"], DEFAULT_WIDGETS[widget_id]["blocks"]
+        )
 
     return base
 
@@ -598,12 +677,14 @@ def _sanitize_widget(widget_id: str, raw: dict[str, Any] | None) -> dict[str, An
 def normalize_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     """Validate and merge raw widget state (built-ins + unlimited custom widgets)."""
     raw_widgets = raw.get("widgets") if isinstance(raw, dict) else None
+    raw_rev = raw.get("revision", 0) if isinstance(raw, dict) else 0
+    revision = _clamp_int(raw_rev, 0, 10**12, 0)
     widgets: dict[str, dict[str, Any]] = {}
 
     if not isinstance(raw_widgets, dict) or not raw_widgets:
         for widget_id in DEFAULT_WIDGETS:
             widgets[widget_id] = _sanitize_widget(widget_id, None)
-        return {"version": SCHEMA_VERSION, "widgets": widgets}
+        return {"version": SCHEMA_VERSION, "revision": revision, "widgets": widgets}
 
     # Preserve built-ins (adding any newly added built-ins from upgrades), then custom widgets.
     for widget_id in DEFAULT_WIDGETS:
@@ -616,7 +697,33 @@ def normalize_state(raw: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(entry, dict):
             widgets[widget_id] = _sanitize_widget(widget_id, entry)
 
-    return {"version": SCHEMA_VERSION, "widgets": widgets}
+    return {"version": SCHEMA_VERSION, "revision": revision, "widgets": widgets}
+
+
+_PATCHABLE_FIELDS = frozenset({
+    "label",
+    "visible",
+    "x",
+    "y",
+    "size",
+    "layout",
+    "bg_color",
+    "bg_opacity",
+    "text_color",
+    "accent_color",
+    "upload_color",
+    "download_color",
+    "font_scale",
+    "corner_radius",
+    "always_on_top",
+    "pin_above_taskbar",
+    "locked",
+    "click_through",
+    "snap_to_edges",
+    "refresh_ms",
+    "options",
+    "blocks",
+})
 
 
 class WidgetConfigStore:
@@ -637,6 +744,11 @@ class WidgetConfigStore:
             logger.warning("Failed reading %s (%s); using widget defaults.", self.path, exc)
             return normalize_state(None)
 
+    def _bump_revision_unlocked(self) -> int:
+        rev = int(self._state.get("revision", 0)) + 1
+        self._state["revision"] = rev
+        return rev
+
     def _save_unlocked(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(self._state, indent=2) + "\n"
@@ -644,7 +756,17 @@ class WidgetConfigStore:
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(payload)
-            os.replace(tmp_name, self.path)
+            last_exc: PermissionError | None = None
+            for attempt in range(5):
+                try:
+                    os.replace(tmp_name, self.path)
+                    last_exc = None
+                    break
+                except PermissionError as exc:
+                    last_exc = exc
+                    time.sleep(0.02 * (attempt + 1))
+            if last_exc is not None:
+                raise last_exc
         except BaseException:
             try:
                 os.unlink(tmp_name)
@@ -663,9 +785,45 @@ class WidgetConfigStore:
 
     def replace_state(self, raw_state: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            self._state = normalize_state(raw_state)
+            prev_rev = int(self._state.get("revision", 0))
+            next_state = normalize_state(raw_state)
+            next_state["revision"] = max(prev_rev, int(next_state.get("revision", 0))) + 1
+            self._state = next_state
             self._save_unlocked()
             return deepcopy(self._state)
+
+    def move_widget(self, widget_id: str, x: int, y: int) -> dict[str, Any] | None:
+        """Update ONLY `(x, y)` coordinates for `widget_id` without touching blocks or style."""
+        with self._lock:
+            item = self._state["widgets"].get(widget_id)
+            if item is None:
+                return None
+            nx = _clamp_int(x, -32768, 32767, item["x"])
+            ny = _clamp_int(y, -32768, 32767, item["y"])
+            if item["x"] == nx and item["y"] == ny:
+                return deepcopy(item)
+            item["x"] = nx
+            item["y"] = ny
+            self._bump_revision_unlocked()
+            self._save_unlocked()
+            return deepcopy(item)
+
+    def patch_widget(self, widget_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
+        """Apply a whitelisted field-level patch to `widget_id` without clobbering other widgets."""
+        if not isinstance(patch, dict):
+            return None
+        filtered = {k: v for k, v in patch.items() if k in _PATCHABLE_FIELDS}
+        if not filtered:
+            return self.get_widget(widget_id)
+        with self._lock:
+            if widget_id not in self._state["widgets"]:
+                return None
+            current = deepcopy(self._state["widgets"][widget_id])
+            current.update(filtered)
+            self._state["widgets"][widget_id] = _sanitize_widget(widget_id, current)
+            self._bump_revision_unlocked()
+            self._save_unlocked()
+            return deepcopy(self._state["widgets"][widget_id])
 
     def create_widget(
         self,
@@ -690,6 +848,7 @@ class WidgetConfigStore:
             }
             item = _sanitize_widget(wid, raw)
             self._state["widgets"][wid] = item
+            self._bump_revision_unlocked()
             self._save_unlocked()
             return deepcopy(item)
 
@@ -717,6 +876,7 @@ class WidgetConfigStore:
                 cloned["layout"] = new_layout
             item = _sanitize_widget(wid, cloned)
             self._state["widgets"][wid] = item
+            self._bump_revision_unlocked()
             self._save_unlocked()
             return deepcopy(item)
 
@@ -726,6 +886,7 @@ class WidgetConfigStore:
             if item is None or item.get("builtin"):
                 return False
             del self._state["widgets"][widget_id]
+            self._bump_revision_unlocked()
             self._save_unlocked()
             return True
 
@@ -736,6 +897,7 @@ class WidgetConfigStore:
             current = deepcopy(self._state["widgets"][widget_id])
             current.update(fields)
             self._state["widgets"][widget_id] = _sanitize_widget(widget_id, current)
+            self._bump_revision_unlocked()
             self._save_unlocked()
             return deepcopy(self._state["widgets"][widget_id])
 
@@ -743,6 +905,7 @@ class WidgetConfigStore:
         with self._lock:
             for wid in self._state["widgets"]:
                 self._state["widgets"][wid]["visible"] = False
+            self._bump_revision_unlocked()
             self._save_unlocked()
             return deepcopy(self._state)
 
@@ -751,5 +914,6 @@ class WidgetConfigStore:
             for wid in self._state["widgets"]:
                 self._state["widgets"][wid]["x"] = -1
                 self._state["widgets"][wid]["y"] = -1
+            self._bump_revision_unlocked()
             self._save_unlocked()
             return deepcopy(self._state)

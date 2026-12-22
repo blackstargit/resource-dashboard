@@ -65,6 +65,8 @@ SYNCHRONIZE = 0x00100000
 WAIT_OBJECT_0 = 0x00000000
 
 TRAY_WINDOW_CLASS = "ResourceDashboardTrayWindow"
+TRAY_QUIT_MESSAGE = "ResourceDashboardTrayQuit"
+MSGFLT_ALLOW = 1
 
 ID_OPEN = 1001
 ID_STATUS = 1002
@@ -113,9 +115,9 @@ if os.name == "nt":
 
 
 def _setup_win32_types():
-    user32 = ctypes.windll.user32
-    shell32 = ctypes.windll.shell32
-    kernel32 = ctypes.windll.kernel32
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wintypes.HMODULE
@@ -183,6 +185,11 @@ def _setup_win32_types():
     user32.DestroyMenu.restype = wintypes.BOOL
     user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
     user32.PostMessageW.restype = wintypes.BOOL
+    if hasattr(user32, "ChangeWindowMessageFilterEx"):
+        user32.ChangeWindowMessageFilterEx.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.DWORD, ctypes.c_void_p,
+        ]
+        user32.ChangeWindowMessageFilterEx.restype = wintypes.BOOL
 
     shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
     shell32.Shell_NotifyIconW.restype = wintypes.BOOL
@@ -236,6 +243,7 @@ def quit_running_tray(
     if not hwnds:
         return True
 
+    quit_msg = user32.RegisterWindowMessageW(TRAY_QUIT_MESSAGE)
     handles: list[int] = []
     seen_pids: set[int] = set()
     for hwnd in hwnds:
@@ -246,6 +254,8 @@ def quit_running_tray(
             handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid.value)
             if handle:
                 handles.append(handle)
+        if quit_msg:
+            user32.PostMessageW(hwnd, quit_msg, 0, 0)
         user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
 
     deadline = time.monotonic() + max(0.5, timeout)
@@ -281,10 +291,11 @@ def run_tray(
     setup_logging(log_file=LOG_FILE or DEFAULT_LOG_FILE)
     user32, shell32, kernel32 = _setup_win32_types()
 
-    # Single-instance guard per port.
+    # Single-instance guard per port (using WinDLL use_last_error=True).
     mutex_name = f"Local\\ResourceDashboardTray_{PORT}"
+    ctypes.set_last_error(0)
     mutex = kernel32.CreateMutexW(None, False, mutex_name)
-    if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         logger.info("Resource Dashboard tray already running on port %d; opening browser.", PORT)
         webbrowser.open(dashboard_url())
         if mutex:
@@ -316,6 +327,7 @@ def run_tray(
     )
     hicon, owns_icon = load_tray_icon(user32)
     taskbar_created_msg = user32.RegisterWindowMessageW("TaskbarCreated")
+    quit_msg = user32.RegisterWindowMessageW(TRAY_QUIT_MESSAGE)
     hwnd_box: list[int] = []
     startup_checked_box: list[bool] = [False]
     menu_open_box: list[bool] = [False]
@@ -333,7 +345,12 @@ def run_tray(
 
         def _worker() -> None:
             try:
-                set_startup_enabled(target_enabled)
+                ok = set_startup_enabled(target_enabled, allow_elevate=True)
+                if not ok:
+                    logger.warning(
+                        "Unable to %s Start with Windows (administrator privilege may be required).",
+                        "enable" if target_enabled else "disable",
+                    )
                 startup_checked_box[0] = is_startup_enabled()
             except Exception:
                 logger.exception("Failed toggling Start with Windows")
@@ -474,7 +491,12 @@ def run_tray(
             return 0
         elif msg == WM_QUERYENDSESSION:
             return 1
-        elif msg in (WM_ENDSESSION, WM_CLOSE):
+        elif msg == WM_ENDSESSION:
+            # wparam == 0 means the user cancelled shutdown/logoff; stay running.
+            if wparam:
+                user32.DestroyWindow(hwnd)
+            return 0
+        elif msg == WM_CLOSE or (quit_msg and msg == quit_msg):
             user32.DestroyWindow(hwnd)
             return 0
         elif msg == WM_DESTROY:
@@ -505,6 +527,11 @@ def run_tray(
             kernel32.CloseHandle(mutex)
         return 1
     hwnd_box.append(hwnd)
+    if quit_msg and hasattr(user32, "ChangeWindowMessageFilterEx"):
+        try:
+            user32.ChangeWindowMessageFilterEx(hwnd, quit_msg, MSGFLT_ALLOW, None)
+        except Exception:
+            pass
 
     _add_icon(hwnd)
     _refresh_startup_async()

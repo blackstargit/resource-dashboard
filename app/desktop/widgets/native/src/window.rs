@@ -8,14 +8,14 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    FindWindowW, GetCursorPos, GetWindowLongPtrW, LoadCursorW, PostMessageW, RegisterClassW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, GWL_EXSTYLE,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SW_HIDE, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CONTEXTMENU,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    FindWindowW, GetCursorPos, GetWindowLongPtrW, IsWindowVisible, LoadCursorW, PostMessageW,
+    RegisterClassW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_CAPTURECHANGED, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 pub const WIDGET_WINDOW_CLASS: PCWSTR = w!("ResourceDashboardWidgetWindow");
@@ -179,12 +179,12 @@ pub fn assert_topmost_above_taskbar(hwnd: HWND) {
     }
 }
 
-/// Return true if any Win32 popup menu (`#32768`) is currently open on screen,
+/// Return true if any visible Win32 popup menu (`#32768`) is currently open on screen,
 /// so taskbar-pin z-order updates never fight or cover open tray/widget menus.
 pub fn is_any_popup_menu_open() -> bool {
     unsafe {
         match FindWindowW(w!("#32768"), PCWSTR::null()) {
-            Ok(h) => !h.is_invalid(),
+            Ok(h) => !h.is_invalid() && IsWindowVisible(h).as_bool(),
             Err(_) => false,
         }
     }
@@ -342,8 +342,25 @@ pub fn show_widget_context_menu(hwnd: HWND, cfg: &WidgetConfig) -> i32 {
             let _ = AppendMenuW(menu, MF_POPUP, layout_menu.0 as usize, w!("Orientation"));
         }
 
-        if matches!(cfg.kind.as_str(), "history_summary" | "top_apps_history") {
-            let cur_range = cfg.opt_str("range", "24h");
+        let has_history_block = cfg.blocks.iter().any(|b| {
+            matches!(
+                b.get("type").and_then(|v| v.as_str()),
+                Some("history_summary" | "top_apps_history")
+            )
+        });
+        if has_history_block || matches!(cfg.kind.as_str(), "history_summary" | "top_apps_history") {
+            let cur_range = cfg
+                .blocks
+                .iter()
+                .find(|b| {
+                    matches!(
+                        b.get("type").and_then(|v| v.as_str()),
+                        Some("history_summary" | "top_apps_history")
+                    )
+                })
+                .and_then(|b| b.get("range").and_then(|v| v.as_str()))
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| cfg.opt_str("range", "24h"));
             if let Ok(range_menu) = CreatePopupMenu() {
                 let _ = AppendMenuW(range_menu, MF_STRING | if cur_range == "1h" { MF_CHECKED } else { Default::default() }, CMD_RANGE_1H as usize, w!("Last 1 Hour"));
                 let _ = AppendMenuW(range_menu, MF_STRING | if cur_range == "24h" { MF_CHECKED } else { Default::default() }, CMD_RANGE_24H as usize, w!("Last 24 Hours"));
@@ -424,6 +441,12 @@ pub fn default_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
 pub fn is_widget_drag_msg(msg: u32) -> bool {
     matches!(
         msg,
-        WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU | WM_LBUTTONDBLCLK
+        WM_LBUTTONDOWN
+            | WM_MOUSEMOVE
+            | WM_LBUTTONUP
+            | WM_CAPTURECHANGED
+            | WM_RBUTTONUP
+            | WM_CONTEXTMENU
+            | WM_LBUTTONDBLCLK
     )
 }

@@ -173,8 +173,9 @@ begin
   begin
     Exec(ExePath, '--quit --timeout 8', ExtractFileDir(ExePath), SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
-  { Safety net in case an older or hung process did not respond to WM_CLOSE }
+  { Safety net in case an older or hung process (or rd-widgets.exe overlay/Studio) did not exit }
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM rd-widgets.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(300);
 end;
 
@@ -428,7 +429,7 @@ var
   ResultCode: Integer;
 begin
   ExePath := ExpandConstant('{app}\{#AppExeName}');
-  SeedFile := ExpandConstant('{app}\.rd-seed.tmp');
+  SeedFile := ExpandConstant('{tmp}\.rd-seed.tmp');
 
   if WizardSilent() then
   begin
@@ -480,15 +481,17 @@ var
   UserName, PsCmd: String;
   ResultCode: Integer;
 begin
-  { Allow unelevated ETW FPS monitoring by adding the installing user to the
-    built-in Windows Performance Log Users group (SID S-1-5-32-559, locale-safe). }
+  { Allow unelevated ETW FPS monitoring by adding the interactive desktop user
+    to the built-in Windows Performance Log Users group (SID S-1-5-32-559, locale-safe). }
   UserName := ExpandConstant('{username}');
   StringChangeEx(UserName, '''', '''''', True);
   PsCmd :=
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' +
     '$sid = New-Object System.Security.Principal.SecurityIdentifier(''S-1-5-32-559''); ' +
     '$grp = $sid.Translate([System.Security.Principal.NTAccount]).Value.Split(''\'')[-1]; ' +
-    'Add-LocalGroupMember -Group $grp -Member ''' + UserName + ''' -ErrorAction SilentlyContinue"';
+    '$interactive = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName; ' +
+    '$target = if ($interactive) { $interactive } else { ''' + UserName + ''' }; ' +
+    'Add-LocalGroupMember -Group $grp -Member $target -ErrorAction SilentlyContinue"';
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), PsCmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 

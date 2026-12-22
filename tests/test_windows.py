@@ -765,7 +765,7 @@ def test_system_hud_dynamic_topics_and_live_ipc():
     tmp_dir = Path(tempfile.mkdtemp())
     store = WidgetConfigStore(path=tmp_dir / "widgets.json")
     hud = store.get_widget("system_hud")
-    assert hud is not None and hud["layout"] == "card"
+    assert hud is not None and hud["layout"] == "vertical"
     assert topics_for_widget(hud) == frozenset({"cpu", "ram", "gpus", "network", "disk"})
 
     # Disabling GPU and Disk must exclude them from TelemetryHub topics.
@@ -792,7 +792,7 @@ def test_system_hud_dynamic_topics_and_live_ipc():
         full_opts = dict(hud["options"])
         full_opts["show_gpu"] = True
         full_opts["show_disk"] = True
-        store.update_widget("system_hud", options=full_opts, layout="card")
+        store.update_widget("system_hud", options=full_opts, layout="vertical")
 
         hub = TelemetryHub(registry=reg, node_id="hud-test")
         host = RustWidgetHost(store=store, exe_path=exe)
@@ -1057,15 +1057,13 @@ def test_widget_maker_v2_custom_blocks_crud_and_live_ipc():
 
             # Switch custom widget from vertical to horizontal live.
             reloaded.update_widget(wid, layout="horizontal")
-            with host._lock:
-                host._send_config_unlocked(refresh_interfaces=False)
+            host.sync()
             time.sleep(0.3)
             assert host._proc is not None and host._proc.poll() is None
 
             # Delete custom widget live and ensure host shuts down cleanly when none visible.
             reloaded.delete_widget(wid)
-            with host._lock:
-                host._reconcile_unlocked()
+            host.sync()
             assert host._proc is None
         finally:
             host.detach_hub()
@@ -1097,6 +1095,219 @@ def test_widget_studio_on_demand_launch_and_reuse():
         assert host._studio_proc is not None and host._studio_proc.pid == first_pid
     finally:
         host.detach_hub()
+    assert host._studio_proc is None
+
+
+def test_store_v1_option_projection_and_layout_normalization():
+    import json
+    from app.desktop.widgets import WidgetConfigStore
+
+    tmp_dir = Path(tempfile.mkdtemp())
+    cfg_file = tmp_dir / "widgets.json"
+    v1_payload = {
+        "version": 1,
+        "widgets": {
+            "net_speed": {
+                "widget_id": "net_speed",
+                "kind": "net_speed",
+                "label": "Net Speed Pill",
+                "layout": "compact",
+                "visible": False,
+                "options": {"unit": "bits", "interface": "Ethernet", "show_arrows": False},
+            },
+            "history_summary": {
+                "widget_id": "history_summary",
+                "kind": "history_summary",
+                "label": "History",
+                "layout": "stacked",
+                "visible": False,
+                "options": {"range": "7d"},
+            },
+            "system_hud": {
+                "widget_id": "system_hud",
+                "kind": "system_hud",
+                "label": "System HUD",
+                "layout": "card",
+                "visible": False,
+                "options": {"show_gpu": False, "show_disk": False},
+            },
+        },
+    }
+    cfg_file.write_text(json.dumps(v1_payload), encoding="utf-8")
+
+    store = WidgetConfigStore(path=cfg_file)
+    net = store.get_widget("net_speed")
+    assert net is not None
+    assert net["layout"] == "horizontal"
+    assert net["blocks"][0]["unit"] == "bits"
+    assert net["blocks"][0]["interface"] == "Ethernet"
+    assert net["blocks"][0]["show_arrows"] is False
+
+    hist = store.get_widget("history_summary")
+    assert hist is not None
+    assert hist["layout"] == "vertical"
+    assert hist["blocks"][0]["range"] == "7d"
+
+    hud = store.get_widget("system_hud")
+    assert hud is not None
+    assert hud["layout"] == "vertical"
+    hud_block_types = [b["type"] for b in hud["blocks"]]
+    assert "gpu" not in hud_block_types
+    assert "storage" not in hud_block_types
+    assert "cpu" in hud_block_types and "ram" in hud_block_types
+
+    cores = store.get_widget("cpu_cores")
+    assert cores is not None and cores["layout"] == "vertical"
+
+
+def test_store_revision_scoped_mutations_and_replace_retry():
+    from app.desktop.widgets import WidgetConfigStore, make_block
+
+    tmp_dir = Path(tempfile.mkdtemp())
+    cfg_file = tmp_dir / "widgets.json"
+    store = WidgetConfigStore(path=cfg_file)
+    rev0 = store.snapshot()["revision"]
+
+    # Studio adds a block then removes it.
+    custom = store.create_widget(
+        "Race Guard",
+        layout="vertical",
+        visible=True,
+        blocks=[make_block("network"), make_block("fps")],
+    )
+    wid = custom["widget_id"]
+    rev1 = store.snapshot()["revision"]
+    assert rev1 > rev0
+
+    snap_removed = store.snapshot()
+    snap_removed["widgets"][wid]["blocks"] = [make_block("network")]
+    store.replace_state(snap_removed)
+    rev2 = store.snapshot()["revision"]
+    assert rev2 > rev1
+
+    # Scoped Overlay drag (including negative multi-monitor coords) must NOT resurrect removed block.
+    moved = store.move_widget(wid, -1200, -300)
+    assert moved is not None
+    assert moved["x"] == -1200 and moved["y"] == -300
+    assert [b["type"] for b in moved["blocks"]] == ["network"]
+    assert store.snapshot()["revision"] > rev2
+
+    # Scoped Overlay context-menu patch preserves blocks & coords.
+    patched = store.patch_widget(wid, {"bg_opacity": 45})
+    assert patched is not None
+    assert patched["bg_opacity"] == 45
+    assert patched["x"] == -1200 and patched["y"] == -300
+    assert [b["type"] for b in patched["blocks"]] == ["network"]
+
+    # Transient PermissionError on Windows os.replace must retry and succeed.
+    real_replace = os.replace
+    attempts = {"n": 0}
+
+    def flaky_replace(src, dst):
+        attempts["n"] += 1
+        if attempts["n"] <= 2:
+            raise PermissionError("simulated AV lock")
+        return real_replace(src, dst)
+
+    os.replace = flaky_replace  # type: ignore[assignment]
+    try:
+        store.update_widget(wid, bg_opacity=60)
+    finally:
+        os.replace = real_replace  # type: ignore[assignment]
+
+    assert attempts["n"] == 3
+    reloaded = WidgetConfigStore(path=cfg_file)
+    assert reloaded.get_widget(wid)["bg_opacity"] == 60
+
+
+def test_host_interleaved_ipc_and_per_widget_telemetry_routing():
+    from app.desktop.widgets import RustWidgetHost, WidgetConfigStore, make_block
+
+    tmp_dir = Path(tempfile.mkdtemp())
+    store = WidgetConfigStore(path=tmp_dir / "widgets.json")
+    w1 = store.create_widget(
+        "NIC Eth + Mem",
+        visible=True,
+        blocks=[
+            make_block("network", interface="Ethernet"),
+            make_block("top_processes", sort_by="memory", count=4),
+        ],
+    )
+    w2 = store.create_widget(
+        "NIC Auto + VRAM",
+        visible=True,
+        blocks=[
+            make_block("network", interface="auto"),
+            make_block("top_processes", sort_by="gpu_memory", count=3),
+        ],
+    )
+    host = RustWidgetHost(store=store, exe_path=tmp_dir / "none.exe")
+
+    # Multi-widget telemetry routing must keep default "network" topic for "auto",
+    # explicit "Ethernet" NIC sampler, and both sort modes simultaneously.
+    topics, _interval_s, net_ifaces, proc_sorts = host._needed_telemetry(store.snapshot())
+    assert "network" in topics
+    assert "Ethernet" in net_ifaces
+    assert proc_sorts.get("memory", 0) >= 4
+    assert proc_sorts.get("gpu_memory", 0) >= 3
+
+    # Interleaved Studio state_changed (block removed) + Overlay widget_moved:
+    # removed block must stay removed and ack_seq must advance.
+    wid = w1["widget_id"]
+    snap = store.snapshot()
+    snap["widgets"][wid]["blocks"] = [make_block("network", interface="Ethernet")]
+    host._handle_child_message({"type": "state_changed", "seq": 5, "state": snap}, from_studio=True)
+    assert host._studio_ack_seq == 5
+    host._handle_child_message({"type": "widget_moved", "widget_id": wid, "x": 320, "y": 140}, from_studio=False)
+
+    final_w1 = store.get_widget(wid)
+    assert final_w1 is not None
+    assert final_w1["x"] == 320 and final_w1["y"] == 140
+    assert [b["type"] for b in final_w1["blocks"]] == ["network"]
+
+    # Studio selection tracking updates _studio_selected_id without errors.
+    host._handle_child_message({"type": "studio_selection", "widget_id": w2["widget_id"]}, from_studio=True)
+    assert host._studio_selected_id == w2["widget_id"]
+
+
+def test_live_burst_orientation_toggles_no_hang():
+    from app.collectors.registry import CollectorRegistry, CollectorSpec
+    from app.core.telemetry import TelemetryHub
+    from app.desktop.widgets import RustWidgetHost, WidgetConfigStore, find_widgets_executable
+
+    exe = find_widgets_executable()
+    if os.name != "nt" or exe is None:
+        return
+
+    tmp_dir = Path(tempfile.mkdtemp())
+    store = WidgetConfigStore(path=tmp_dir / "widgets.json")
+    reg = CollectorRegistry()
+    reg.register(CollectorSpec(name="cpu", collect=lambda: {"percent": 22.0, "count": 8, "freq_mhz": 3800.0}, available=lambda: True))
+    reg.register(CollectorSpec(name="ram", collect=lambda: {"used_gb": 10.0, "total_gb": 32.0, "percent": 31.2}, available=lambda: True))
+    reg.register(CollectorSpec(name="network", collect=lambda: {"rx_bytes_s": 80_000, "tx_bytes_s": 12_000, "rx_total_gb": 0.5, "tx_total_gb": 0.2}, available=lambda: True))
+    hub = TelemetryHub(registry=reg, node_id="burst-test")
+    host = RustWidgetHost(store=store, exe_path=exe)
+    try:
+        host.attach_hub(hub)
+        host.set_widget_visible("system_hud", True)
+        assert host.open_settings("system_hud") is True
+        assert host._proc is not None and host._proc.poll() is None
+        assert host._studio_proc is not None and host._studio_proc.poll() is None
+
+        t0 = time.monotonic()
+        for layout in ("horizontal", "vertical", "expanded", "horizontal") * 3:
+            store.update_widget("system_hud", layout=layout)
+            host._push_config(to_overlay=True, to_studio=True, refresh_interfaces=False)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 3.0, f"Burst orientation toggles stalled for {elapsed:.2f}s"
+
+        time.sleep(0.4)
+        assert host._proc is not None and host._proc.poll() is None
+        assert host._studio_proc is not None and host._studio_proc.poll() is None
+    finally:
+        host.detach_hub()
+        hub.stop()
+    assert host._proc is None
     assert host._studio_proc is None
 
 

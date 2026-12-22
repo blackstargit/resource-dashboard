@@ -136,29 +136,69 @@ def is_startup_enabled(task_name: str = DEFAULT_TASK_NAME) -> bool:
     return _is_registry_run_enabled()
 
 
-def set_startup_enabled(enabled: bool, task_name: str = DEFAULT_TASK_NAME) -> bool:
+def _run_schtasks_elevated(args: list[str]) -> bool:
+    """Prompt UAC once to run `schtasks.exe` elevated when modifying an admin-owned task."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        params = subprocess.list2cmdline(args)
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", "schtasks.exe", params, None, 0
+        )
+        return int(rc) > 32
+    except Exception as exc:
+        logger.warning("Elevated schtasks launch failed: %s", exc)
+        return False
+
+
+def set_startup_enabled(
+    enabled: bool,
+    task_name: str = DEFAULT_TASK_NAME,
+    *,
+    allow_elevate: bool = False,
+) -> bool:
     """Enable or disable auto-start at Windows logon. Returns True on success."""
     if os.name != "nt":
         return False
     exists, _ = _query_task_state(task_name)
     if exists:
         flag = "/ENABLE" if enabled else "/DISABLE"
-        proc = _run_schtasks(["/Change", "/TN", task_name, flag])
+        cmd_args = ["/Change", "/TN", task_name, flag]
+        proc = _run_schtasks(cmd_args)
         if proc is not None and proc.returncode == 0:
             if not enabled:
                 _set_registry_run_enabled(False)
             logger.info("Scheduled task '%s' %s.", task_name, "enabled" if enabled else "disabled")
             return True
+
         stderr = (proc.stderr or proc.stdout).strip() if proc is not None else "schtasks unavailable"
+        if allow_elevate and _run_schtasks_elevated(cmd_args):
+            # Poll briefly for elevated schtasks to complete.
+            import time
+
+            for _ in range(15):
+                time.sleep(0.2)
+                _ex, cur_en = _query_task_state(task_name)
+                if cur_en == enabled:
+                    if not enabled:
+                        _set_registry_run_enabled(False)
+                    logger.info(
+                        "Scheduled task '%s' %s via elevation.",
+                        task_name,
+                        "enabled" if enabled else "disabled",
+                    )
+                    return True
+
         logger.warning(
-            "Could not update scheduled task '%s' (%s); falling back to HKCU Run.",
+            "Could not update admin scheduled task '%s' (%s); refusing duplicate HKCU Run fallback.",
             task_name,
             stderr,
         )
         if not enabled:
             _set_registry_run_enabled(False)
-            return False
-        return _set_registry_run_enabled(True)
+        return False
 
     ok = _set_registry_run_enabled(enabled)
     if ok:

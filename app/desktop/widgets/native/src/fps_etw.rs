@@ -312,6 +312,7 @@ impl MultiPidFpsTracker {
 struct SharedEtw {
     tracker: Mutex<MultiPidFpsTracker>,
     target_pid: AtomicU32,
+    stop_requested: AtomicBool,
     self_pid: u32,
     qpc_freq: f64,
 }
@@ -339,10 +340,22 @@ fn get_shared() -> Arc<SharedEtw> {
         Arc::new(SharedEtw {
             tracker: Mutex::new(MultiPidFpsTracker::default()),
             target_pid: AtomicU32::new(0),
+            stop_requested: AtomicBool::new(false),
             self_pid: std::process::id(),
             qpc_freq: qpc_frequency(),
         })
     }))
+}
+
+unsafe extern "system" fn etw_buffer_callback(_logfile: *mut EVENT_TRACE_LOGFILEW) -> u32 {
+    let Some(shared) = SHARED_ETW.get() else {
+        return 0;
+    };
+    if shared.stop_requested.load(Ordering::Relaxed) {
+        0
+    } else {
+        1
+    }
 }
 
 unsafe extern "system" fn etw_event_callback(record: *mut EVENT_RECORD) {
@@ -424,11 +437,20 @@ impl FpsMonitor {
         self.running.load(Ordering::Relaxed)
     }
 
+    pub fn needs_admin(&self) -> bool {
+        self.needs_admin
+    }
+
     pub fn ensure_running(&mut self) {
         if self.is_running() || self.needs_admin {
             return;
         }
-        let _ = get_shared();
+        // Clean up stale handle/thread if ProcessTrace exited unexpectedly.
+        if self.trace_handle.is_some() || self.thread.is_some() {
+            self.stop();
+        }
+        let shared = get_shared();
+        shared.stop_requested.store(false, Ordering::Relaxed);
         let mut name_w: Vec<u16> = SESSION_NAME.encode_utf16().chain(Some(0)).collect();
 
         unsafe {
@@ -496,6 +518,7 @@ impl FpsMonitor {
             logfile.LoggerName = PWSTR(name_w.as_mut_ptr());
             logfile.Anonymous1.ProcessTraceMode =
                 PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+            logfile.BufferCallback = Some(etw_buffer_callback);
             logfile.Anonymous2.EventRecordCallback = Some(etw_event_callback);
 
             let trace_handle = OpenTraceW(&mut logfile);
@@ -524,26 +547,38 @@ impl FpsMonitor {
     }
 
     pub fn stop(&mut self) {
-        if !self.is_running() && self.trace_handle.is_none() {
+        if !self.is_running() && self.trace_handle.is_none() && self.thread.is_none() {
             return;
         }
-        let mut name_w: Vec<u16> = SESSION_NAME.encode_utf16().chain(Some(0)).collect();
-        unsafe {
-            let mut stop_buf = TracePropsBuf::new();
-            let _ = ControlTraceW(
-                CONTROLTRACE_HANDLE::default(),
-                PWSTR(name_w.as_mut_ptr()),
-                stop_buf.as_mut_ptr(),
-                EVENT_TRACE_CONTROL_STOP,
-            );
-            if let Some(handle) = self.trace_handle.take() {
-                let _ = CloseTrace(handle);
-            }
-        }
+        let shared = get_shared();
+        shared.stop_requested.store(true, Ordering::Relaxed);
         self.running.store(false, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+
+        let handle = self.trace_handle.take();
+        let join_handle = self.thread.take();
+
+        // Stop the ETW session and join ProcessTrace on a detached helper thread so
+        // the Win32 overlay UI thread NEVER freezes waiting for kernel buffer flush.
+        let _ = thread::Builder::new()
+            .name("rd-etw-stop".to_string())
+            .spawn(move || {
+                let mut name_w: Vec<u16> = SESSION_NAME.encode_utf16().chain(Some(0)).collect();
+                unsafe {
+                    let mut stop_buf = TracePropsBuf::new();
+                    let _ = ControlTraceW(
+                        CONTROLTRACE_HANDLE::default(),
+                        PWSTR(name_w.as_mut_ptr()),
+                        stop_buf.as_mut_ptr(),
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                    if let Some(h) = handle {
+                        let _ = CloseTrace(h);
+                    }
+                }
+                if let Some(t) = join_handle {
+                    let _ = t.join();
+                }
+            });
     }
 
     /// Update the active foreground window PID and return the latest FPS snapshot.

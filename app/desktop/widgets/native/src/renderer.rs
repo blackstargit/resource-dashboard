@@ -1,11 +1,13 @@
 use crate::format::parse_hex_rgb;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use windows::core::{PCWSTR, Result};
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
+use windows::Win32::Foundation::{COLORREF, D2DERR_RECREATE_TARGET, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, D2D1_ELLIPSE,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -20,45 +22,157 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
-    HDC,
+    HDC, HGDIOBJ,
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
+/// RAII wrapper for a reusable top-down 32-bit BGRA GDI DIBSection + memory DC.
+/// Guarantees zero GDI handle leaks on errors or resize.
+struct CachedDib {
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut u8,
+    width: i32,
+    height: i32,
+}
+
+impl CachedDib {
+    fn new(width: i32, height: i32) -> Result<Self> {
+        let w = width.max(1);
+        let h = height.max(1);
+        unsafe {
+            let mem_dc: HDC = CreateCompatibleDC(HDC::default());
+            if mem_dc.is_invalid() {
+                return Err(windows::core::Error::from_win32());
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hbmp = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = DeleteDC(mem_dc);
+                    return Err(err);
+                }
+            };
+            let old_obj = SelectObject(mem_dc, hbmp);
+            Ok(Self {
+                mem_dc,
+                hbmp,
+                old_obj,
+                bits: bits as *mut u8,
+                width: w,
+                height: h,
+            })
+        }
+    }
+}
+
+impl Drop for CachedDib {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_invalid() {
+                if !self.old_obj.is_invalid() {
+                    SelectObject(self.mem_dc, self.old_obj);
+                }
+                if !self.hbmp.is_invalid() {
+                    let _ = DeleteObject(self.hbmp);
+                }
+                let _ = DeleteDC(self.mem_dc);
+            }
+        }
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct FormatKey {
+    family: String,
+    size_tenths: u16,
+    bold: bool,
+    align_right: bool,
+}
+
 pub struct D2DRenderer {
-    _d2d_factory: ID2D1Factory,
+    d2d_factory: ID2D1Factory,
     pub dwrite_factory: IDWriteFactory,
-    pub target: ID2D1DCRenderTarget,
+    target: RefCell<ID2D1DCRenderTarget>,
+    brush: RefCell<Option<ID2D1SolidColorBrush>>,
+    text_formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
+    dib_cache: RefCell<Option<CachedDib>>,
 }
 
 impl D2DRenderer {
+    fn create_dc_target(d2d_factory: &ID2D1Factory) -> Result<ID2D1DCRenderTarget> {
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            ..Default::default()
+        };
+        unsafe {
+            let target = d2d_factory.CreateDCRenderTarget(&props)?;
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            Ok(target)
+        }
+    }
+
     pub fn new() -> Result<Self> {
         unsafe {
             let d2d_factory: ID2D1Factory =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                ..Default::default()
-            };
-            let target = d2d_factory.CreateDCRenderTarget(&props)?;
-            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-
+            let target = Self::create_dc_target(&d2d_factory)?;
             Ok(Self {
-                _d2d_factory: d2d_factory,
+                d2d_factory,
                 dwrite_factory,
-                target,
+                target: RefCell::new(target),
+                brush: RefCell::new(None),
+                text_formats: RefCell::new(HashMap::new()),
+                dib_cache: RefCell::new(None),
             })
         }
     }
 
+    fn recreate_target(&self) -> Result<()> {
+        *self.brush.borrow_mut() = None;
+        let new_target = Self::create_dc_target(&self.d2d_factory)?;
+        *self.target.borrow_mut() = new_target;
+        Ok(())
+    }
+
+    /// Return the single cached solid-color brush updated to `color`, avoiding
+    /// per-draw COM brush allocations.
+    fn solid_brush(&self, color: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush> {
+        let mut slot = self.brush.borrow_mut();
+        if let Some(b) = slot.as_ref() {
+            unsafe {
+                b.SetColor(&color);
+            }
+            return Ok(b.clone());
+        }
+        let target = self.target.borrow();
+        let created = unsafe { target.CreateSolidColorBrush(&color, None)? };
+        *slot = Some(created.clone());
+        Ok(created)
+    }
+
+    /// Return a cached `IDWriteTextFormat` for the given font spec.
     pub fn create_text_format(
         &self,
         font_family: &str,
@@ -66,6 +180,17 @@ impl D2DRenderer {
         bold: bool,
         align_right: bool,
     ) -> Result<IDWriteTextFormat> {
+        let size_tenths = (font_size.clamp(6.0, 96.0) * 10.0).round() as u16;
+        let key = FormatKey {
+            family: font_family.to_string(),
+            size_tenths,
+            bold,
+            align_right,
+        };
+        if let Some(cached) = self.text_formats.borrow().get(&key) {
+            return Ok(cached.clone());
+        }
+
         let family_w: Vec<u16> = font_family.encode_utf16().chain(Some(0)).collect();
         let locale_w: Vec<u16> = "en-US".encode_utf16().chain(Some(0)).collect();
         let weight = if bold {
@@ -73,14 +198,15 @@ impl D2DRenderer {
         } else {
             DWRITE_FONT_WEIGHT_MEDIUM
         };
-        unsafe {
+        let actual_size = (size_tenths as f32) / 10.0;
+        let fmt = unsafe {
             let fmt = self.dwrite_factory.CreateTextFormat(
                 PCWSTR(family_w.as_ptr()),
                 None,
                 weight,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                font_size,
+                actual_size,
                 PCWSTR(locale_w.as_ptr()),
             )?;
             fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -90,11 +216,77 @@ impl D2DRenderer {
                 DWRITE_TEXT_ALIGNMENT_LEADING
             })?;
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            Ok(fmt)
+            fmt
+        };
+
+        let mut cache = self.text_formats.borrow_mut();
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(key, fmt.clone());
+        Ok(fmt)
+    }
+
+    fn ensure_dib(&self, w: i32, h: i32) -> Result<()> {
+        let mut slot = self.dib_cache.borrow_mut();
+        let reuse = slot
+            .as_ref()
+            .map(|d| d.width == w && d.height == h)
+            .unwrap_or(false);
+        if !reuse {
+            *slot = Some(CachedDib::new(w, h)?);
+        }
+        Ok(())
+    }
+
+    fn draw_into_cached_dib<F>(&self, w: i32, h: i32, draw_fn: F) -> Result<()>
+    where
+        F: Fn(&D2DRenderer, f32, f32) -> Result<()>,
+    {
+        self.ensure_dib(w, h)?;
+        let mem_dc = self
+            .dib_cache
+            .borrow()
+            .as_ref()
+            .map(|d| d.mem_dc)
+            .unwrap_or_default();
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+
+        let attempt = || -> Result<()> {
+            unsafe {
+                let target = self.target.borrow().clone();
+                target.BindDC(mem_dc, &rc)?;
+                target.BeginDraw();
+                target.Clear(Some(&D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }));
+                let inner_res = draw_fn(self, w as f32, h as f32);
+                let end_res = target.EndDraw(None, None);
+                inner_res?;
+                end_res?;
+            }
+            Ok(())
+        };
+
+        match attempt() {
+            Ok(()) => Ok(()),
+            Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
+                self.recreate_target()?;
+                attempt()
+            }
+            Err(err) => Err(err),
         }
     }
 
-    /// Paint a layered window atomically using a 32-bit premultiplied BGRA DIB + UpdateLayeredWindow.
+    /// Paint a layered window atomically using a reusable 32-bit premultiplied BGRA DIB + UpdateLayeredWindow.
     pub fn paint_layered<F>(
         &self,
         hwnd: HWND,
@@ -105,86 +297,39 @@ impl D2DRenderer {
         draw_fn: F,
     ) -> Result<()>
     where
-        F: FnOnce(&D2DRenderer, f32, f32) -> Result<()>,
+        F: Fn(&D2DRenderer, f32, f32) -> Result<()>,
     {
         let w = width.max(1);
         let h = height.max(1);
+        self.draw_into_cached_dib(w, h, draw_fn)?;
 
+        let dib_ref = self.dib_cache.borrow();
+        let Some(dib) = dib_ref.as_ref() else {
+            return Ok(());
+        };
         unsafe {
-            let mem_dc: HDC = CreateCompatibleDC(HDC::default());
-            if mem_dc.is_invalid() {
-                return Ok(());
-            }
-
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down DIB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
+            let pt_dst = POINT { x, y };
+            let pt_src = POINT { x: 0, y: 0 };
+            let sz = SIZE { cx: w, cy: h };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
             };
-
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let hbmp: HBITMAP = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
-            let old_obj = SelectObject(mem_dc, hbmp);
-
-            let rc = RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
-            };
-
-            let draw_result = (|| -> Result<()> {
-                self.target.BindDC(mem_dc, &rc)?;
-                self.target.BeginDraw();
-                self.target.Clear(Some(&D2D1_COLOR_F {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.0,
-                }));
-                let inner_res = draw_fn(self, w as f32, h as f32);
-                let end_res = self.target.EndDraw(None, None);
-                inner_res?;
-                end_res?;
-                Ok(())
-            })();
-
-            if draw_result.is_ok() {
-                let pt_dst = POINT { x, y };
-                let pt_src = POINT { x: 0, y: 0 };
-                let sz = SIZE { cx: w, cy: h };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                let _ = UpdateLayeredWindow(
-                    hwnd,
-                    HDC::default(),
-                    Some(&pt_dst),
-                    Some(&sz),
-                    mem_dc,
-                    Some(&pt_src),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                );
-            }
-
-            SelectObject(mem_dc, old_obj);
-            let _ = DeleteObject(hbmp);
-            let _ = DeleteDC(mem_dc);
-
-            draw_result
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                HDC::default(),
+                Some(&pt_dst),
+                Some(&sz),
+                dib.mem_dc,
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
         }
+        Ok(())
     }
 
     /// Render a widget offscreen via the exact same Direct2D/DirectWrite pipeline
@@ -192,61 +337,18 @@ impl D2DRenderer {
     /// 1:1 WYSIWYG previews and automated pixel-level verification tests.
     pub fn render_to_rgba<F>(&self, width: i32, height: i32, draw_fn: F) -> Result<Vec<u8>>
     where
-        F: FnOnce(&D2DRenderer, f32, f32) -> Result<()>,
+        F: Fn(&D2DRenderer, f32, f32) -> Result<()>,
     {
         let w = width.max(1);
         let h = height.max(1);
+        self.draw_into_cached_dib(w, h, draw_fn)?;
+
         let pixel_count = (w as usize) * (h as usize);
-
-        unsafe {
-            let mem_dc: HDC = CreateCompatibleDC(HDC::default());
-            if mem_dc.is_invalid() {
-                return Ok(vec![0u8; pixel_count * 4]);
-            }
-
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down DIB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let hbmp: HBITMAP = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
-            let old_obj = SelectObject(mem_dc, hbmp);
-
-            let rc = RECT {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
-            };
-
-            let draw_result = (|| -> Result<()> {
-                self.target.BindDC(mem_dc, &rc)?;
-                self.target.BeginDraw();
-                self.target.Clear(Some(&D2D1_COLOR_F {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.0,
-                }));
-                let inner_res = draw_fn(self, w as f32, h as f32);
-                let end_res = self.target.EndDraw(None, None);
-                inner_res?;
-                end_res?;
-                Ok(())
-            })();
-
-            let mut rgba = vec![0u8; pixel_count * 4];
-            if draw_result.is_ok() && !bits.is_null() {
-                let src = std::slice::from_raw_parts(bits as *const u8, pixel_count * 4);
+        let mut rgba = vec![0u8; pixel_count * 4];
+        let dib_ref = self.dib_cache.borrow();
+        if let Some(dib) = dib_ref.as_ref() {
+            if !dib.bits.is_null() {
+                let src = unsafe { std::slice::from_raw_parts(dib.bits, pixel_count * 4) };
                 for (dst_px, src_px) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
                     // Direct2D DIB is premultiplied BGRA; swap B <-> R to premultiplied RGBA.
                     dst_px[0] = src_px[2];
@@ -255,14 +357,8 @@ impl D2DRenderer {
                     dst_px[3] = src_px[3];
                 }
             }
-
-            SelectObject(mem_dc, old_obj);
-            let _ = DeleteObject(hbmp);
-            let _ = DeleteDC(mem_dc);
-
-            draw_result?;
-            Ok(rgba)
         }
+        Ok(rgba)
     }
 
     pub fn draw_background(
@@ -288,53 +384,42 @@ impl D2DRenderer {
             radiusY: r,
         };
 
+        let target = self.target.borrow().clone();
         unsafe {
             if alpha <= 0.001 {
-                // Invisible 1/255 alpha hit-test mask so 0% transparent text-only
-                // widgets remain smoothly draggable unless Click-Through is active.
                 if allow_hit_backing {
-                    let hit_brush = self.target.CreateSolidColorBrush(
-                        &D2D1_COLOR_F {
-                            r: 0.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 1.0 / 255.0,
-                        },
-                        None,
-                    )?;
-                    self.target.FillRoundedRectangle(&rounded, &hit_brush);
+                    let hit_brush = self.solid_brush(D2D1_COLOR_F {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 1.0 / 255.0,
+                    })?;
+                    target.FillRoundedRectangle(&rounded, &hit_brush);
                 }
                 return Ok(());
             }
 
             let (cr, cg, cb) = parse_hex_rgb(bg_hex, (0.06, 0.09, 0.16));
-            let bg_brush = self.target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: cr,
-                    g: cg,
-                    b: cb,
-                    a: alpha,
-                },
-                None,
-            )?;
-            self.target.FillRoundedRectangle(&rounded, &bg_brush);
+            let bg_brush = self.solid_brush(D2D1_COLOR_F {
+                r: cr,
+                g: cg,
+                b: cb,
+                a: alpha,
+            })?;
+            target.FillRoundedRectangle(&rounded, &bg_brush);
 
-            // Subtle crisp border for glass / solid pills.
             let border_luma = if (cr * 0.299 + cg * 0.587 + cb * 0.114) > 0.6 {
                 0.0
             } else {
                 1.0
             };
-            let border_brush = self.target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: border_luma,
-                    g: border_luma,
-                    b: border_luma,
-                    a: (alpha * 0.22).clamp(0.06, 0.22),
-                },
-                None,
-            )?;
-            self.target.DrawRoundedRectangle(&rounded, &border_brush, 1.0, None);
+            let border_brush = self.solid_brush(D2D1_COLOR_F {
+                r: border_luma,
+                g: border_luma,
+                b: border_luma,
+                a: (alpha * 0.22).clamp(0.06, 0.22),
+            })?;
+            target.DrawRoundedRectangle(&rounded, &border_brush, 1.0, None);
         }
         Ok(())
     }
@@ -349,25 +434,23 @@ impl D2DRenderer {
     ) -> Result<()> {
         let wide: Vec<u16> = text.encode_utf16().collect();
         let (r, g, b) = parse_hex_rgb(color_hex, (0.97, 0.98, 0.99));
+        let target = self.target.borrow().clone();
 
         unsafe {
             if with_shadow {
-                let shadow_brush = self.target.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                        a: 0.85,
-                    },
-                    None,
-                )?;
+                let shadow_brush = self.solid_brush(D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.85,
+                })?;
                 let shadow_rect = D2D_RECT_F {
                     left: rect.left + 1.0,
                     top: rect.top + 1.0,
                     right: rect.right + 1.0,
                     bottom: rect.bottom + 1.0,
                 };
-                self.target.DrawText(
+                target.DrawText(
                     &wide,
                     format,
                     &shadow_rect,
@@ -377,11 +460,8 @@ impl D2DRenderer {
                 );
             }
 
-            let fg_brush = self.target.CreateSolidColorBrush(
-                &D2D1_COLOR_F { r, g, b, a: 1.0 },
-                None,
-            )?;
-            self.target.DrawText(
+            let fg_brush = self.solid_brush(D2D1_COLOR_F { r, g, b, a: 1.0 })?;
+            target.DrawText(
                 &wide,
                 format,
                 &rect,
@@ -413,36 +493,31 @@ impl D2DRenderer {
 
         let (tr, tg, tb) = parse_hex_rgb(text_hex, (0.95, 0.96, 0.98));
         let (fr, fg, fb) = parse_hex_rgb(fill_hex, (0.22, 0.74, 0.97));
+        let target = self.target.borrow().clone();
 
         unsafe {
             let track_alpha = if transparent_bg { 0.30 } else { 0.16 };
-            let track_brush = self.target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: tr,
-                    g: tg,
-                    b: tb,
-                    a: track_alpha,
-                },
-                None,
-            )?;
+            let track_brush = self.solid_brush(D2D1_COLOR_F {
+                r: tr,
+                g: tg,
+                b: tb,
+                a: track_alpha,
+            })?;
             let track_rr = D2D1_ROUNDED_RECT {
                 rect,
                 radiusX: radius,
                 radiusY: radius,
             };
-            self.target.FillRoundedRectangle(&track_rr, &track_brush);
+            target.FillRoundedRectangle(&track_rr, &track_brush);
 
             let fill_w = (w * clamped).clamp(0.0, w);
             if fill_w >= 1.5 {
-                let fill_brush = self.target.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: fr,
-                        g: fg,
-                        b: fb,
-                        a: 0.95,
-                    },
-                    None,
-                )?;
+                let fill_brush = self.solid_brush(D2D1_COLOR_F {
+                    r: fr,
+                    g: fg,
+                    b: fb,
+                    a: 0.95,
+                })?;
                 let fill_rr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: rect.left,
@@ -453,7 +528,7 @@ impl D2DRenderer {
                     radiusX: radius,
                     radiusY: radius,
                 };
-                self.target.FillRoundedRectangle(&fill_rr, &fill_brush);
+                target.FillRoundedRectangle(&fill_rr, &fill_brush);
             }
         }
         Ok(())
@@ -462,17 +537,15 @@ impl D2DRenderer {
     /// Draw a subtle 1 px horizontal divider line.
     pub fn draw_divider(&self, x0: f32, x1: f32, y: f32, color_hex: &str, alpha: f32) -> Result<()> {
         let (r, g, b) = parse_hex_rgb(color_hex, (1.0, 1.0, 1.0));
+        let target = self.target.borrow().clone();
         unsafe {
-            let brush = self.target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r,
-                    g,
-                    b,
-                    a: alpha.clamp(0.0, 1.0),
-                },
-                None,
-            )?;
-            self.target.FillRectangle(
+            let brush = self.solid_brush(D2D1_COLOR_F {
+                r,
+                g,
+                b,
+                a: alpha.clamp(0.0, 1.0),
+            })?;
+            target.FillRectangle(
                 &D2D_RECT_F {
                     left: x0,
                     top: y,
@@ -504,17 +577,15 @@ impl D2DRenderer {
         };
         let (tr, tg, tb) = parse_hex_rgb(text_hex, (0.95, 0.96, 0.98));
         let (fr, fg, fb) = parse_hex_rgb(fill_hex, (0.22, 0.74, 0.97));
+        let target = self.target.borrow().clone();
         unsafe {
-            let track_brush = self.target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: tr,
-                    g: tg,
-                    b: tb,
-                    a: if transparent_bg { 0.28 } else { 0.14 },
-                },
-                None,
-            )?;
-            self.target.FillRoundedRectangle(
+            let track_brush = self.solid_brush(D2D1_COLOR_F {
+                r: tr,
+                g: tg,
+                b: tb,
+                a: if transparent_bg { 0.28 } else { 0.14 },
+            })?;
+            target.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect,
                     radiusX: radius,
@@ -525,16 +596,13 @@ impl D2DRenderer {
 
             let fill_h = (h * clamped).clamp(0.0, h);
             if fill_h >= 1.5 {
-                let fill_brush = self.target.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: fr,
-                        g: fg,
-                        b: fb,
-                        a: 0.95,
-                    },
-                    None,
-                )?;
-                self.target.FillRoundedRectangle(
+                let fill_brush = self.solid_brush(D2D1_COLOR_F {
+                    r: fr,
+                    g: fg,
+                    b: fb,
+                    a: 0.95,
+                })?;
+                target.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: rect.left,
@@ -561,17 +629,15 @@ impl D2DRenderer {
         radius: f32,
     ) -> Result<()> {
         let (r, g, b) = parse_hex_rgb(fill_hex, (0.22, 0.74, 0.97));
+        let target = self.target.borrow().clone();
         unsafe {
-            let brush = self.target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r,
-                    g,
-                    b,
-                    a: alpha.clamp(0.05, 0.95),
-                },
-                None,
-            )?;
-            self.target.FillRoundedRectangle(
+            let brush = self.solid_brush(D2D1_COLOR_F {
+                r,
+                g,
+                b,
+                a: alpha.clamp(0.05, 0.95),
+            })?;
+            target.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect,
                     radiusX: radius,
@@ -597,19 +663,16 @@ impl D2DRenderer {
         let h = (rect.bottom - rect.top).max(6.0);
         let (tr, tg, tb) = parse_hex_rgb(text_hex, (0.95, 0.96, 0.98));
         let (lr, lg, lb) = parse_hex_rgb(line_hex, (0.22, 0.74, 0.97));
+        let target = self.target.borrow().clone();
 
         unsafe {
-            // Subtle plot backing & midline
-            let bg_brush = self.target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: tr,
-                    g: tg,
-                    b: tb,
-                    a: if transparent_bg { 0.14 } else { 0.06 },
-                },
-                None,
-            )?;
-            self.target.FillRoundedRectangle(
+            let bg_brush = self.solid_brush(D2D1_COLOR_F {
+                r: tr,
+                g: tg,
+                b: tb,
+                a: if transparent_bg { 0.14 } else { 0.06 },
+            })?;
+            target.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect,
                     radiusX: 4.0,
@@ -618,17 +681,14 @@ impl D2DRenderer {
                 &bg_brush,
             );
 
-            let grid_brush = self.target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: tr,
-                    g: tg,
-                    b: tb,
-                    a: if transparent_bg { 0.20 } else { 0.10 },
-                },
-                None,
-            )?;
+            let grid_brush = self.solid_brush(D2D1_COLOR_F {
+                r: tr,
+                g: tg,
+                b: tb,
+                a: if transparent_bg { 0.20 } else { 0.10 },
+            })?;
             let mid_y = rect.top + h * 0.5;
-            self.target.DrawLine(
+            target.DrawLine(
                 D2D_POINT_2F { x: rect.left + 2.0, y: mid_y },
                 D2D_POINT_2F { x: rect.right - 2.0, y: mid_y },
                 &grid_brush,
@@ -667,24 +727,21 @@ impl D2DRenderer {
                 }
             };
 
-            let line_brush = self.target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: lr,
-                    g: lg,
-                    b: lb,
-                    a: 0.96,
-                },
-                None,
-            )?;
+            let line_brush = self.solid_brush(D2D1_COLOR_F {
+                r: lr,
+                g: lg,
+                b: lb,
+                a: 0.96,
+            })?;
 
             if values.len() >= 2 {
                 let mut prev = to_pt(0, values[0], values.len());
                 for (i, &v) in values.iter().enumerate().skip(1) {
                     let cur = to_pt(i, v, values.len());
-                    self.target.DrawLine(prev, cur, &line_brush, 1.7, None);
+                    target.DrawLine(prev, cur, &line_brush, 1.7, None);
                     prev = cur;
                 }
-                self.target.FillEllipse(
+                target.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: prev,
                         radiusX: 2.3,
@@ -694,7 +751,7 @@ impl D2DRenderer {
                 );
             } else {
                 let pt = to_pt(0, values[0], 1);
-                self.target.FillEllipse(
+                target.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: pt,
                         radiusX: 2.5,
